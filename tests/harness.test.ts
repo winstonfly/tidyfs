@@ -234,4 +234,37 @@ describe('tidyfs Harness end-to-end', () => {
       await fs.rm(workDir, { recursive: true, force: true });
     }
   });
+
+  it('finds organized files and exact SHA1 duplicates instantly from SQLite index', async () => {
+    const workDir = await mkTempDir();
+    const dbDir = await mkTempDir();
+    const dbPath = path.join(dbDir, 'tidyfs.db');
+
+    await writeFile(workDir, 'Q1_planning_2026.docx', 'same-content');
+    await writeFile(workDir, 'Q1_planning_copy.docx', 'same-content');
+    await writeFile(workDir, 'Vacation_Tokyo.jpg', 'photo');
+
+    const st = await LocalStore.create(workDir);
+    const db = new TidyDB(dbPath);
+    try {
+      const nodes = await st.list({ computeSha1: true, ignoreTrash: true });
+      db.replaceStoreNodes(st.id, nodes);
+
+      const hits = db.searchNodes({ query: 'planning 2026', storeId: st.id });
+      expect(hits).toHaveLength(1);
+      expect(hits[0].name).toBe('Q1_planning_2026.docx');
+
+      const extHits = db.searchNodes({ ext: 'jpg', storeId: st.id });
+      expect(extHits).toHaveLength(1);
+      expect(extHits[0].name).toBe('Vacation_Tokyo.jpg');
+
+      const dups = db.findDuplicates(st.id);
+      expect(dups).toHaveLength(1);
+      expect(dups[0].files).toHaveLength(2);
+    } finally {
+      db.close();
+      await fs.rm(workDir, { recursive: true, force: true });
+      await fs.rm(dbDir, { recursive: true, force: true });
+    }
+  });
 });

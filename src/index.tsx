@@ -15,7 +15,19 @@ import { DEFAULT_RULE_FILE_NAME, defaultRuleSetTemplate, loadRuleSet } from './p
 import { LocalStore, TRASH_DIR_NAME } from './store/local.js';
 import { App } from './tui/App.js';
 
-const SUBCOMMANDS = new Set(['init', 'scan', 'plan', 'diff', 'apply', 'log', 'undo', 'gc', 'distill', 'help']);
+const SUBCOMMANDS = new Set(['init', 'scan', 'plan', 'diff', 'apply', 'log', 'undo', 'gc', 'distill', 'find', 'help']);
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let val = bytes / 1024;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(1)} ${units[idx]}`;
+}
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -235,6 +247,65 @@ async function main(): Promise<void> {
         const refreshed = await st.list({ ignoreTrash: true });
         db.replaceStoreNodes(st.id, refreshed);
         console.log(`Reverted ${summary.txId} (${summary.reverted} ops undone). Target restored.`);
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('find [query...]')
+    .description('Instantly search indexed files by keyword, extension, or SHA1 duplicates (0 tokens)')
+    .option('-d, --dir <dir>', 'Restrict search to a specific directory (omit to search all indexed directories)')
+    .option('-e, --ext <ext>', 'Filter by file extension (e.g. .pdf, docx)')
+    .option('--dups', 'List exact SHA1 duplicate file groups')
+    .option('-n, --limit <n>', 'Maximum number of results', '30')
+    .action(async (queryParts: string[], opts: { dir?: string; ext?: string; dups?: boolean; limit: string }) => {
+      const db = getDb();
+      const t0 = Date.now();
+      try {
+        let storeId: string | undefined;
+        if (opts.dir) {
+          const abs = path.resolve(opts.dir);
+          storeId = `local:${abs}`;
+        }
+
+        if (opts.dups) {
+          const groups = db.findDuplicates(storeId);
+          const ms = Date.now() - t0;
+          if (groups.length === 0) {
+            console.log(`No exact SHA1 duplicates found (${ms}ms). Tip: run "tidyfs scan <dir> --sha1" first.`);
+            return;
+          }
+          console.log(`Found ${groups.length} duplicate group(s) (${ms}ms):\n`);
+          for (const g of groups) {
+            console.log(`SHA1 ${g.sha1.slice(0, 12)} (${formatBytes(g.size)} each, ${g.files.length} copies):`);
+            for (const f of g.files) {
+              const full = path.join(f.rootPath, f.relPath.replace(/^\/+/, ''));
+              console.log(`  - ${full}`);
+            }
+          }
+          return;
+        }
+
+        const query = queryParts.join(' ').trim();
+        const hits = db.searchNodes({
+          query,
+          storeId,
+          ext: opts.ext,
+          limit: Number(opts.limit) || 30,
+        });
+        const ms = Date.now() - t0;
+        if (hits.length === 0) {
+          console.log(`No matching files found (${ms}ms).`);
+          return;
+        }
+        console.log(`Found ${hits.length} file(s) in ${ms}ms:\n`);
+        for (const h of hits) {
+          const full = h.storeId.startsWith('local:')
+            ? path.join(h.rootPath, h.relPath.replace(/^\/+/, ''))
+            : `${h.rootPath}${h.relPath}`;
+          console.log(`${formatBytes(h.size).padStart(9)}  ${full}`);
+        }
       } finally {
         db.close();
       }

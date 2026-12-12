@@ -32,6 +32,22 @@ export interface OpRecord {
   error: string;
 }
 
+export interface SearchOptions {
+  query?: string; // Space-separated keywords (AND match against name & rel_path)
+  storeId?: string; // Optional: restrict to a specific store; omit to search across all indexed dirs
+  ext?: string; // Optional: filter by extension (e.g. ".pdf" or "pdf")
+  limit?: number;
+}
+
+export interface SearchHit extends FileNode {
+  rootPath: string; // Derived local/remote root for display
+}
+
+export interface DuplicateGroup {
+  sha1: string;
+  size: number;
+  files: SearchHit[];
+}
 export function defaultDbPath(): string {
   return path.join(homedir(), '.tidyfs', 'tidyfs.db');
 }
@@ -288,5 +304,119 @@ CREATE TABLE IF NOT EXISTS sync_tasks (
          WHERE op_id = ?`,
       )
       .run(status, inverseJson, inverseJson, error, opId);
+  }
+
+  /**
+   * Millisecond-level search against the local SQLite Shadow FS index.
+   * Supports multi-keyword AND matching, extension filtering, and cross-directory lookup.
+   */
+  searchNodes(opts: SearchOptions = {}): SearchHit[] {
+    const where: string[] = ['is_dir = 0'];
+    const params: (string | number)[] = [];
+
+    if (opts.storeId) {
+      where.push('store_id = ?');
+      params.push(opts.storeId);
+    }
+
+    if (opts.ext) {
+      const cleanExt = opts.ext.trim().toLowerCase();
+      const normExt = cleanExt.startsWith('.') ? cleanExt : `.${cleanExt}`;
+      where.push('LOWER(name) LIKE ?');
+      params.push(`%${normExt}`);
+    }
+
+    const tokens = (opts.query ?? '')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    for (const tok of tokens) {
+      where.push('(LOWER(name) LIKE ? OR LOWER(rel_path) LIKE ?)');
+      const pat = `%${tok.toLowerCase()}%`;
+      params.push(pat, pat);
+    }
+
+    const limit = opts.limit && opts.limit > 0 ? opts.limit : 50;
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT store_id, node_id, parent_id, rel_path, name, size, sha1, is_dir, mod_time
+         FROM nodes
+         WHERE ${where.join(' AND ')}
+         ORDER BY rel_path ASC
+         LIMIT ?`,
+      )
+      .all(...params) as Record<string, unknown>[];
+
+    return rows.map((r) => {
+      const storeId = String(r.store_id);
+      const rootPath = storeId.startsWith('local:') ? storeId.slice('local:'.length) : storeId;
+      return {
+        storeId,
+        rootPath,
+        nodeId: String(r.node_id),
+        parentId: String(r.parent_id),
+        relPath: String(r.rel_path),
+        name: String(r.name),
+        size: Number(r.size),
+        sha1: String(r.sha1 ?? ''),
+        isDir: Number(r.is_dir) === 1,
+        modTime: String(r.mod_time),
+      };
+    });
+  }
+
+  /**
+   * Returns groups of exact SHA1 duplicates from the Shadow FS index.
+   */
+  findDuplicates(storeId?: string): DuplicateGroup[] {
+    const where = storeId ? `is_dir = 0 AND sha1 != '' AND store_id = ?` : `is_dir = 0 AND sha1 != ''`;
+    const dupShaRows = (
+      storeId
+        ? this.db
+            .prepare(`SELECT sha1 FROM nodes WHERE ${where} GROUP BY sha1 HAVING COUNT(*) > 1`)
+            .all(storeId)
+        : this.db.prepare(`SELECT sha1 FROM nodes WHERE ${where} GROUP BY sha1 HAVING COUNT(*) > 1`).all()
+    ) as Array<{ sha1: string }>;
+
+    const groups: DuplicateGroup[] = [];
+    for (const { sha1 } of dupShaRows) {
+      const rows = (
+        storeId
+          ? this.db
+              .prepare(
+                `SELECT store_id, node_id, parent_id, rel_path, name, size, sha1, is_dir, mod_time
+                 FROM nodes WHERE store_id = ? AND sha1 = ? AND is_dir = 0 ORDER BY LENGTH(name) ASC, rel_path ASC`,
+              )
+              .all(storeId, sha1)
+          : this.db
+              .prepare(
+                `SELECT store_id, node_id, parent_id, rel_path, name, size, sha1, is_dir, mod_time
+                 FROM nodes WHERE sha1 = ? AND is_dir = 0 ORDER BY LENGTH(name) ASC, rel_path ASC`,
+              )
+              .all(sha1)
+      ) as Record<string, unknown>[];
+
+      const files: SearchHit[] = rows.map((r) => {
+        const sid = String(r.store_id);
+        return {
+          storeId: sid,
+          rootPath: sid.startsWith('local:') ? sid.slice('local:'.length) : sid,
+          nodeId: String(r.node_id),
+          parentId: String(r.parent_id),
+          relPath: String(r.rel_path),
+          name: String(r.name),
+          size: Number(r.size),
+          sha1: String(r.sha1 ?? ''),
+          isDir: false,
+          modTime: String(r.mod_time),
+        };
+      });
+      if (files.length > 1) {
+        groups.push({ sha1, size: files[0].size, files });
+      }
+    }
+    return groups;
   }
 }

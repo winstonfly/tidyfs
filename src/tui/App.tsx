@@ -17,6 +17,7 @@ const BRAND = '#D97757'; // Claude Code signature warm terracotta accent
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 const SLASH_COMMANDS = [
+  { cmd: '/find', desc: 'Instantly locate files by keyword or --dups (e.g. /find 规划 docx)' },
   { cmd: '/plan', desc: 'Generate a reversible change plan (0-token rules + optional AI)' },
   { cmd: '/distill', desc: 'Distill natural language (or latest plan) into 0-token tidyfs.yaml' },
   { cmd: '/scan', desc: 'Rescan target directory into Shadow FS (add --sha1 for dedup)' },
@@ -701,6 +702,42 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     if (text.startsWith('/undo')) {
       const argTx = text.split(/\s+/)[1];
       await runUndo(argTx);
+      return;
+    }
+
+    if (text.startsWith('/find')) {
+      const q = text.slice('/find'.length).trim();
+      const t0 = Date.now();
+      const db = new TidyDB(dbPath);
+      try {
+        const storeId = `local:${resolvedRoot}`;
+        if (q === '--dups') {
+          const groups = db.findDuplicates(storeId);
+          const ms = Date.now() - t0;
+          const lines =
+            groups.length === 0
+              ? [`No SHA1 duplicates found (${ms}ms). Run /scan --sha1 first.`]
+              : groups.flatMap((g) => [
+                  `SHA1 ${g.sha1.slice(0, 10)} (${g.files.length} copies):`,
+                  ...g.files.map((f) => `  • ${path.join(f.rootPath, f.relPath.replace(/^\/+/, ''))}`),
+                ]);
+          pushItem({ kind: 'tool', tool: 'Find', args: '--dups', lines: lines.slice(0, 12), status: 'ok' });
+          return;
+        }
+
+        const hits = db.searchNodes({ query: q, storeId, limit: 12 });
+        const ms = Date.now() - t0;
+        const lines =
+          hits.length === 0
+            ? [`No matching files for "${q}" (${ms}ms)`]
+            : [
+                `${hits.length} match(es) in ${ms}ms:`,
+                ...hits.map((h) => `  ${path.join(h.rootPath, h.relPath.replace(/^\/+/, ''))}`),
+              ];
+        pushItem({ kind: 'tool', tool: 'Find', args: q || '*', lines, status: 'ok' });
+      } finally {
+        db.close();
+      }
       return;
     }
 
