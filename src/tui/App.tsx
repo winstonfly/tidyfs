@@ -10,6 +10,7 @@ import { Executor, type OpProgressEvent } from '../harness/executor.js';
 import { distillFromPlan, distillFromPrompt, type DistillResult } from '../planner/distill.js';
 import { isLLMEnabled, loadLLMConfigFromEnv } from '../planner/llm.js';
 import { generatePlan } from '../planner/planner.js';
+import { refinePlanDeterministically } from '../planner/refine.js';
 import { DEFAULT_RULE_FILE_NAME, defaultRuleSetTemplate, loadRuleSet } from '../planner/rules.js';
 import { LocalStore } from '../store/local.js';
 
@@ -91,11 +92,12 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
   const [timeline, setTimeline] = useState<TimelineItem[]>([]);
   const [liveExec, setLiveExec] = useState<LiveExecution | null>(null);
 
-  // Interactive approval / op-toggle / yaml-distill state
+  // Interactive approval / op-toggle / inline-refine / yaml-distill state
   const [pending, setPending] = useState<PendingPlan | null>(null);
   const [pendingYaml, setPendingYaml] = useState<DistillResult | null>(null);
-  const [uiMode, setUiMode] = useState<'input' | 'approve' | 'review' | 'approve-yaml'>('input');
-  const [menuIdx, setMenuIdx] = useState(0); // 0=Apply, 1=Review & toggle, 2=Distill YAML, 3=Cancel
+  const [uiMode, setUiMode] = useState<'input' | 'approve' | 'review' | 'refine' | 'approve-yaml'>('input');
+  const [refineInput, setRefineInput] = useState('');
+  const [menuIdx, setMenuIdx] = useState(0); // 0=Apply, 1=Review, 2=Refine, 3=Distill YAML, 4=Cancel
   const [reviewCursor, setReviewCursor] = useState(0);
   const [excludedIds, setExcludedIds] = useState<Set<string>>(new Set());
   const [expandDiff, setExpandDiff] = useState(false);
@@ -320,10 +322,78 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     }
   };
 
+  const handleRefineSubmit = async (raw: string): Promise<void> => {
+    const text = raw.trim();
+    setRefineInput('');
+    if (!pending) {
+      setUiMode('input');
+      return;
+    }
+    if (!text) {
+      setUiMode('approve');
+      return;
+    }
+
+    setBusy(true);
+    setBusyLabel(`Refining plan: ${text}`);
+    try {
+      const db = new TidyDB(dbPath);
+      try {
+        const nodes = db.listNodes(pending.plan.storeId);
+        const res = refinePlanDeterministically(pending.plan, pending.ops, excludedIds, nodes, text);
+
+        if (res.handledDeterministically) {
+          if (res.plan.txId !== pending.plan.txId) {
+            db.savePlan(res.plan, res.ops);
+          }
+          setPending({
+            plan: res.plan,
+            ops: res.ops,
+            diffLines: buildDiffLines(res.ops),
+          });
+          setExcludedIds(res.excludedOpIds);
+          pushItem({
+            kind: 'tool',
+            tool: 'Refine',
+            args: text,
+            lines: [res.summary],
+            status: 'ok',
+          });
+          setUiMode('approve');
+          return;
+        }
+      } finally {
+        db.close();
+      }
+
+      // Fallback to LLM replanning if configured
+      if (isLLMEnabled(llmCfg)) {
+        const combinedPrompt = [pending.plan.prompt, text].filter(Boolean).join('; ');
+        await runPlan(combinedPrompt, pending.plan.pack);
+      } else {
+        pushItem({
+          kind: 'hint',
+          text: 'Tip: Use "别动 <name>", "把 <.ext> 放到 </Dir>", "exclude <pat>", or "move <.ext> -> </Dir>" (or set OPENAI_API_KEY for free-form AI refinement).',
+        });
+        setUiMode('approve');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // Keyboard handling for Claude-style Approval Menu, Op Toggle Review, and YAML Distill Approval
   useInput(
     (ch, key) => {
       if (busy) return;
+
+      if (uiMode === 'refine') {
+        if (key.escape) {
+          setRefineInput('');
+          setUiMode('approve');
+        }
+        return;
+      }
 
       if (uiMode === 'approve-yaml' && pendingYaml) {
         if (ch === 'y' || ch === 'Y' || key.return) {
@@ -367,9 +437,9 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
 
       if (uiMode === 'approve') {
         if (key.upArrow) {
-          setMenuIdx((i) => (i + 3) % 4);
+          setMenuIdx((i) => (i + 4) % 5);
         } else if (key.downArrow) {
-          setMenuIdx((i) => (i + 1) % 4);
+          setMenuIdx((i) => (i + 1) % 5);
         } else if (key.tab) {
           setExpandDiff((v) => !v);
         } else if (ch === '1' || ch === 'y' || ch === 'Y') {
@@ -377,9 +447,12 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
         } else if (ch === '2') {
           setReviewCursor(0);
           setUiMode('review');
-        } else if (ch === '3' || ch === 's' || ch === 'S') {
+        } else if (ch === '3' || ch === 'r' || ch === 'R') {
+          setRefineInput('');
+          setUiMode('refine');
+        } else if (ch === '4' || ch === 's' || ch === 'S') {
           void triggerDistillFromPending(pending, excludedIds);
-        } else if (ch === '4' || ch === 'n' || ch === 'N' || key.escape) {
+        } else if (ch === '5' || ch === 'n' || ch === 'N' || key.escape) {
           pushItem({ kind: 'hint', text: `Cancelled draft ${pending.plan.txId}. Refine your prompt or edit tidyfs.yaml.` });
           setPending(null);
           setExcludedIds(new Set());
@@ -390,6 +463,9 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
             setReviewCursor(0);
             setUiMode('review');
           } else if (menuIdx === 2) {
+            setRefineInput('');
+            setUiMode('refine');
+          } else if (menuIdx === 3) {
             void triggerDistillFromPending(pending, excludedIds);
           } else {
             pushItem({ kind: 'hint', text: `Cancelled draft ${pending.plan.txId}.` });
@@ -886,7 +962,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       )}
 
       {/* Claude-style Interactive Diff & Approval Menu */}
-      {pending && uiMode === 'approve' && (
+      {pending && (uiMode === 'approve' || uiMode === 'refine') && (
         <Box borderStyle="round" borderColor={BRAND} paddingX={1} flexDirection="column" marginBottom={1}>
           <Box justifyContent="space-between">
             <Text bold color={BRAND}>
@@ -923,18 +999,37 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
             )}
           </Box>
 
-          <Text bold>Do you want to apply this plan?</Text>
-          {[
-            `1. Yes, apply ${selectedCount} file ops (reversible via /undo)`,
-            `2. Review & toggle individual ops (Space to include/exclude)`,
-            `3. Distill this plan into tidyfs.yaml (0-token reuse)`,
-            `4. No, cancel and refine`,
-          ].map((label, idx) => (
-            <Text key={idx} color={menuIdx === idx ? BRAND : undefined} bold={menuIdx === idx}>
-              {menuIdx === idx ? '❯ ' : '  '}
-              {label}
-            </Text>
-          ))}
+          {uiMode === 'approve' ? (
+            <>
+              <Text bold>Do you want to apply this plan?</Text>
+              {[
+                `1. Yes, apply ${selectedCount} file ops (reversible via /undo)`,
+                `2. Review & toggle individual ops (Space to include/exclude)`,
+                `3. Refine this plan inline (e.g. "别动 房产证.jpg" / "把 .torrent 放到 /Torrents")`,
+                `4. Distill this plan into tidyfs.yaml (0-token reuse)`,
+                `5. No, cancel`,
+              ].map((label, idx) => (
+                <Text key={idx} color={menuIdx === idx ? BRAND : undefined} bold={menuIdx === idx}>
+                  {menuIdx === idx ? '❯ ' : '  '}
+                  {label}
+                </Text>
+              ))}
+            </>
+          ) : (
+            <Box borderStyle="single" borderColor="yellow" paddingX={1}>
+              <Text bold color="yellow">
+                Refine ❯{' '}
+              </Text>
+              <TextInput
+                value={refineInput}
+                onChange={setRefineInput}
+                onSubmit={(val) => {
+                  void handleRefineSubmit(val);
+                }}
+                placeholder='e.g. 别动 房产证.jpg | 把 .torrent 放到 /Torrents | exclude *.dmg (Esc back)'
+              />
+            </Box>
+          )}
         </Box>
       )}
 
@@ -1028,12 +1123,14 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       <Box justifyContent="space-between" paddingX={1}>
         <Text dimColor>
           {uiMode === 'approve'
-            ? '↑↓ select · Enter confirm · Tab expand · s distill · Esc cancel'
+            ? '↑↓ select · Enter confirm · r refine · s distill · Tab expand · Esc cancel'
             : uiMode === 'review'
               ? '↑↓ navigate · Space toggle · Enter apply · Esc back'
-              : uiMode === 'approve-yaml'
-                ? 'Enter / y save tidyfs.yaml · Esc / n discard'
-                : 'Type / for commands · Enter to submit · Ctrl+C to exit'}
+              : uiMode === 'refine'
+                ? 'Enter apply refinement · Esc back to menu'
+                : uiMode === 'approve-yaml'
+                  ? 'Enter / y save tidyfs.yaml · Esc / n discard'
+                  : 'Type / for commands · Enter to submit · Ctrl+C to exit'}
         </Text>
         <Text dimColor>zero hard-deletes</Text>
       </Box>

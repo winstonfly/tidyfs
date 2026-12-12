@@ -8,6 +8,7 @@ import React from 'react';
 import { TidyDB } from './db/sqlite.js';
 import { formatDiff } from './harness/diff.js';
 import { Executor, gcTrash } from './harness/executor.js';
+import { runMcpServer } from './mcp/server.js';
 import { distillFromPlan, distillFromPrompt } from './planner/distill.js';
 import { loadLLMConfigFromEnv } from './planner/llm.js';
 import { generatePlan } from './planner/planner.js';
@@ -15,7 +16,7 @@ import { DEFAULT_RULE_FILE_NAME, defaultRuleSetTemplate, loadRuleSet } from './p
 import { LocalStore, TRASH_DIR_NAME } from './store/local.js';
 import { App } from './tui/App.js';
 
-const SUBCOMMANDS = new Set(['init', 'scan', 'plan', 'diff', 'apply', 'log', 'undo', 'gc', 'distill', 'find', 'help']);
+const SUBCOMMANDS = new Set(['init', 'scan', 'plan', 'diff', 'apply', 'log', 'undo', 'gc', 'distill', 'find', 'mcp', 'help']);
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -350,6 +351,14 @@ async function main(): Promise<void> {
         process.stdout.write(result.yaml);
         console.log(`\n# Preview only (${result.ruleCount} rules, source=${result.source}). Add --write to save to ${yamlPath}`);
       }
+    });
+
+  program
+    .command('mcp')
+    .description('Start a stdio MCP server exposing safe tidyfs tools (scan/find/plan/apply/undo/distill)')
+    .action(async () => {
+      const opts = program.opts<{ db?: string }>();
+      await runMcpServer(opts.db);
     });
 
   program

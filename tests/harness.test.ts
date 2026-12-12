@@ -4,8 +4,10 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { TidyDB } from '../src/db/sqlite.js';
 import { Executor } from '../src/harness/executor.js';
+import { createTidyMcpServer } from '../src/mcp/server.js';
 import { distillFromPlan } from '../src/planner/distill.js';
 import { generatePlan } from '../src/planner/planner.js';
+import { refinePlanDeterministically } from '../src/planner/refine.js';
 import { defaultRuleSetTemplate, parseRuleSet } from '../src/planner/rules.js';
 import { LocalStore } from '../src/store/local.js';
 
@@ -272,6 +274,40 @@ describe('tidyfs Harness end-to-end', () => {
       db.close();
       await fs.rm(workDir, { recursive: true, force: true });
       await fs.rm(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refines draft plans inline (exclude + move override) and instantiates MCP server', async () => {
+    const workDir = await mkTempDir();
+    await writeFile(workDir, '房产证.jpg', 'id-photo');
+    await writeFile(workDir, 'movie.torrent', 'torrent-data');
+    await writeFile(workDir, 'notes.docx', 'doc-data');
+
+    const st = await LocalStore.create(workDir);
+    try {
+      const nodes = await st.list({ ignoreTrash: true });
+      const initial = await generatePlan(
+        { storeId: st.id, rootPath: st.root, pack: 'general', prompt: '' },
+        nodes,
+      );
+
+      // 1. Exclude 房产证.jpg
+      const r1 = refinePlanDeterministically(initial.plan, initial.ops, new Set(), nodes, '别动 房产证.jpg');
+      expect(r1.handledDeterministically).toBe(true);
+      expect(r1.excludedOpIds.size).toBe(1);
+
+      // 2. Route untouched .torrent files to /Torrents
+      const r2 = refinePlanDeterministically(r1.plan, r1.ops, r1.excludedOpIds, nodes, '把 .torrent 放到 /Torrents');
+      expect(r2.handledDeterministically).toBe(true);
+      expect(r2.report.ok).toBe(true);
+      expect(r2.ops.some((o) => o.payloadJson.includes('movie.torrent') && o.payloadJson.includes('/Torrents'))).toBe(true);
+      expect(r2.ops.some((o) => o.payloadJson.includes('房产证.jpg'))).toBe(false);
+
+      // 3. Verify MCP server initializes cleanly
+      const mcp = createTidyMcpServer();
+      expect(mcp).toBeDefined();
+    } finally {
+      await fs.rm(workDir, { recursive: true, force: true });
     }
   });
 });
