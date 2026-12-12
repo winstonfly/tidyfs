@@ -12,6 +12,8 @@ import { isLLMEnabled, loadLLMConfigFromEnv } from '../planner/llm.js';
 import { generatePlan } from '../planner/planner.js';
 import { refinePlanDeterministically } from '../planner/refine.js';
 import { DEFAULT_RULE_FILE_NAME, defaultRuleSetTemplate, loadRuleSet } from '../planner/rules.js';
+import { loadTMDBConfigFromEnv } from '../planner/tmdb.js';
+import { openStore } from '../store/factory.js';
 import { LocalStore } from '../store/local.js';
 
 const BRAND = '#D97757'; // Claude Code signature warm terracotta accent
@@ -81,7 +83,12 @@ function describeOpShort(op: OpRecord): { tag: string; summary: string } {
 
 export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): React.ReactElement {
   const { exit } = useApp();
-  const resolvedRoot = useMemo(() => path.resolve(targetDir), [targetDir]);
+  const isRemoteTarget = useMemo(
+    () => /^([A-Za-z0-9_-]+:|115:\/\/|webdav:\/\/|s3:\/\/|https?:\/\/)/.test(targetDir.trim()),
+    [targetDir],
+  );
+  const resolvedRoot = useMemo(() => (isRemoteTarget ? targetDir.trim() : path.resolve(targetDir)), [targetDir, isRemoteTarget]);
+  const [activeStoreId, setActiveStoreId] = useState<string>('');
   const [pack, setPack] = useState(initialPack);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
@@ -120,21 +127,26 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
 
   const refreshScan = async (computeSha1 = false): Promise<{ files: number; dirs: number; hasYaml: boolean; ms: number }> => {
     const t0 = Date.now();
-    const st = await LocalStore.create(resolvedRoot);
+    const st = await openStore(resolvedRoot);
     const db = new TidyDB(dbPath);
     try {
+      setActiveStoreId(st.id);
       const nodes = await st.list({ computeSha1, ignoreTrash: true });
       db.replaceStoreNodes(st.id, nodes);
       const files = nodes.filter((n) => !n.isDir).length;
       const dirs = nodes.filter((n) => n.isDir).length;
-      const hasYaml = await fs
-        .stat(path.join(st.root, DEFAULT_RULE_FILE_NAME))
-        .then(() => true)
-        .catch(() => false);
+      const hasYaml =
+        st instanceof LocalStore
+          ? await fs
+              .stat(path.join(st.root, DEFAULT_RULE_FILE_NAME))
+              .then(() => true)
+              .catch(() => false)
+          : false;
       const stats = { files, dirs, hasYaml };
       setFileStats(stats);
       return { ...stats, ms: Date.now() - t0 };
     } finally {
+      await st.close?.();
       db.close();
     }
   };
@@ -184,7 +196,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     });
 
     try {
-      const st = await LocalStore.create(resolvedRoot);
+      const st = await openStore(resolvedRoot);
       const db = new TidyDB(dbPath);
       try {
         const exec = new Executor(db, st);
@@ -243,6 +255,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
           status: 'ok',
         });
       } finally {
+        await st.close?.();
         db.close();
       }
     } catch (err: unknown) {
@@ -512,30 +525,34 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     setBusyLabel(`Planning (${activePack}) against Shadow FS...`);
     const t0 = Date.now();
     try {
-      const st = await LocalStore.create(resolvedRoot);
+      const st = await openStore(resolvedRoot);
       const db = new TidyDB(dbPath);
       try {
+        setActiveStoreId(st.id);
         let nodes = db.listNodes(st.id);
         if (nodes.length === 0) {
           nodes = await st.list({ ignoreTrash: true });
           db.replaceStoreNodes(st.id, nodes);
         }
 
-        const yamlPath = path.join(st.root, DEFAULT_RULE_FILE_NAME);
-        const ruleSet = await fs
-          .stat(yamlPath)
-          .then(() => loadRuleSet(yamlPath))
-          .catch(() => undefined);
+        const ruleSet =
+          st instanceof LocalStore
+            ? await fs
+                .stat(path.join(st.root, DEFAULT_RULE_FILE_NAME))
+                .then(() => loadRuleSet(path.join(st.root, DEFAULT_RULE_FILE_NAME)))
+                .catch(() => undefined)
+            : undefined;
 
         const result = await generatePlan(
           {
             storeId: st.id,
-            rootPath: st.root,
+            rootPath: resolvedRoot,
             pack: activePack,
             prompt,
             generateNfo: true,
             ruleSet,
             llm: llmCfg,
+            tmdb: loadTMDBConfigFromEnv(),
           },
           nodes,
         );
@@ -578,6 +595,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
         setMenuIdx(0);
         setUiMode('approve');
       } finally {
+        await st.close?.();
         db.close();
       }
     } catch (err: unknown) {
@@ -613,54 +631,58 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
         const plan = db.getPlan(txId);
         if (!plan) throw new Error(`Transaction ${txId} not found`);
 
-        const st = await LocalStore.create(plan.rootPath);
-        const exec = new Executor(db, st);
-        const res = await exec.undo(txId, {
-          onProgress: (ev) => {
-            const { tag, summary: desc } = describeOpShort(ev.op);
-            const entry: LiveStep = {
-              opId: ev.op.opId,
-              tag,
-              summary: desc,
-              state: ev.state,
-              durationMs: ev.durationMs,
-            };
-            const idx = recordedSteps.findIndex((s) => s.opId === ev.op.opId);
-            if (idx >= 0) recordedSteps[idx] = entry;
-            else recordedSteps.push(entry);
+        const st = await openStore(plan.rootPath);
+        try {
+          const exec = new Executor(db, st);
+          const res = await exec.undo(txId, {
+            onProgress: (ev) => {
+              const { tag, summary: desc } = describeOpShort(ev.op);
+              const entry: LiveStep = {
+                opId: ev.op.opId,
+                tag,
+                summary: desc,
+                state: ev.state,
+                durationMs: ev.durationMs,
+              };
+              const idx = recordedSteps.findIndex((s) => s.opId === ev.op.opId);
+              if (idx >= 0) recordedSteps[idx] = entry;
+              else recordedSteps.push(entry);
 
-            setLiveExec({
-              phase: 'undo',
-              txId: txId!,
-              current: ev.state === 'running' ? ev.index - 1 : ev.index,
-              total: ev.total,
-              steps: [...recordedSteps],
-            });
-          },
-        });
+              setLiveExec({
+                phase: 'undo',
+                txId: txId!,
+                current: ev.state === 'running' ? ev.index - 1 : ev.index,
+                total: ev.total,
+                steps: [...recordedSteps],
+              });
+            },
+          });
 
-        const nodes = await st.list({ ignoreTrash: true });
-        db.replaceStoreNodes(st.id, nodes);
-        setFileStats((prev) => ({
-          ...prev,
-          files: nodes.filter((n) => !n.isDir).length,
-          dirs: nodes.filter((n) => n.isDir).length,
-        }));
+          const nodes = await st.list({ ignoreTrash: true });
+          db.replaceStoreNodes(st.id, nodes);
+          setFileStats((prev) => ({
+            ...prev,
+            files: nodes.filter((n) => !n.isDir).length,
+            dirs: nodes.filter((n) => n.isDir).length,
+          }));
 
-        const elapsed = Date.now() - t0;
-        const lines = recordedSteps
-          .filter((s) => s.tag !== 'MKDIR')
-          .slice(0, 5)
-          .map((s) => `↺ ${s.tag.padEnd(6)} ${s.summary} (${s.durationMs ?? 0}ms)`);
-        lines.push(`Reverted ${res.reverted} ops in ${elapsed}ms. Target fully restored.`);
+          const elapsed = Date.now() - t0;
+          const lines = recordedSteps
+            .filter((s) => s.tag !== 'MKDIR')
+            .slice(0, 5)
+            .map((s) => `↺ ${s.tag.padEnd(6)} ${s.summary} (${s.durationMs ?? 0}ms)`);
+          lines.push(`Reverted ${res.reverted} ops in ${elapsed}ms. Target fully restored.`);
 
-        pushItem({
-          kind: 'tool',
-          tool: 'Undo',
-          args: res.txId,
-          lines,
-          status: 'ok',
-        });
+          pushItem({
+            kind: 'tool',
+            tool: 'Undo',
+            args: res.txId,
+            lines,
+            status: 'ok',
+          });
+        } finally {
+          await st.close?.();
+        }
       } finally {
         db.close();
       }
@@ -786,7 +808,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       const t0 = Date.now();
       const db = new TidyDB(dbPath);
       try {
-        const storeId = `local:${resolvedRoot}`;
+        const storeId = activeStoreId || `local:${resolvedRoot}`;
         if (q === '--dups') {
           const groups = db.findDuplicates(storeId);
           const ms = Date.now() - t0;

@@ -216,4 +216,6 @@ export class LocalStore implements Store {
       return false;
     }
   }
+
+  async close(): Promise<void> {}
 }

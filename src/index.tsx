@@ -98,25 +98,26 @@ async function main(): Promise<void> {
     });
 
   program
-    .command('scan <dir>')
-    .description('Scan a directory into the local SQLite Shadow FS')
+    .command('scan <target>')
+    .description('Scan a local dir, remote URI, or alias (e.g. my115:) into Shadow FS')
     .option('--sha1', 'Compute SHA1 hashes for exact duplicate detection')
-    .action(async (dir: string, opts: { sha1?: boolean }) => {
-      const st = await LocalStore.create(dir);
+    .action(async (target: string, opts: { sha1?: boolean }) => {
+      const st = await openStore(target);
       const db = getDb();
       try {
         const nodes = await st.list({ computeSha1: Boolean(opts.sha1), ignoreTrash: true });
         db.replaceStoreNodes(st.id, nodes);
         const files = nodes.filter((n) => !n.isDir).length;
         const dirs = nodes.filter((n) => n.isDir).length;
-        console.log(`Scanned ${st.root} -> ${files} files, ${dirs} dirs stored in Shadow FS`);
+        console.log(`Scanned ${target} (${st.id}) -> ${files} files, ${dirs} dirs stored in Shadow FS`);
       } finally {
+        await st.close?.();
         db.close();
       }
     });
 
   program
-    .command('plan <dir> [instruction]')
+    .command('plan <target> [instruction]')
     .description('Generate a validated change plan from Shadow FS without touching real files')
     .option('--pack <name>', 'Domain pack: general | media', 'general')
     .option('-r, --rules <path>', 'Path to declarative tidyfs.yaml rules file')
@@ -125,11 +126,11 @@ async function main(): Promise<void> {
     .option('--rescan', 'Force a fresh scan before planning')
     .action(
       async (
-        dir: string,
+        target: string,
         instruction = '',
         opts: { pack: string; rules?: string; nfo: boolean; llm: boolean; rescan?: boolean },
       ) => {
-        const st = await LocalStore.create(dir);
+        const st = await openStore(target);
         const db = getDb();
         try {
           let nodes = db.listNodes(st.id);
@@ -139,7 +140,7 @@ async function main(): Promise<void> {
           }
 
           let rulePath = opts.rules;
-          if (!rulePath) {
+          if (!rulePath && st instanceof LocalStore) {
             const candidate = path.join(st.root, DEFAULT_RULE_FILE_NAME);
             const exists = await fs
               .stat(candidate)
@@ -153,7 +154,7 @@ async function main(): Promise<void> {
           const result = await generatePlan(
             {
               storeId: st.id,
-              rootPath: st.root,
+              rootPath: st instanceof LocalStore ? st.root : target,
               pack: opts.pack,
               prompt: instruction,
               generateNfo: opts.nfo,
@@ -176,6 +177,7 @@ async function main(): Promise<void> {
             console.log(`\nNext step: tidyfs apply ${result.plan.txId}`);
           }
         } finally {
+          await st.close?.();
           db.close();
         }
       },
@@ -220,18 +222,22 @@ async function main(): Promise<void> {
           }
         }
 
-        const st = await LocalStore.create(plan.rootPath);
-        const exec = new Executor(db, st);
-        const summary = await exec.apply(txId, {
-          minConfidence: Number(opts.minConfidence) || 0,
-          resume: Boolean(opts.resume),
-        });
+        const st = await openStore(plan.rootPath);
+        try {
+          const exec = new Executor(db, st);
+          const summary = await exec.apply(txId, {
+            minConfidence: Number(opts.minConfidence) || 0,
+            resume: Boolean(opts.resume),
+          });
 
-        const refreshed = await st.list({ ignoreTrash: true });
-        db.replaceStoreNodes(st.id, refreshed);
+          const refreshed = await st.list({ ignoreTrash: true });
+          db.replaceStoreNodes(st.id, refreshed);
 
-        console.log(`Applied ${summary.txId}: done=${summary.done} skipped=${summary.skipped} failed=${summary.failed}`);
-        console.log(`To revert everything: tidyfs undo ${summary.txId}`);
+          console.log(`Applied ${summary.txId}: done=${summary.done} skipped=${summary.skipped} failed=${summary.failed}`);
+          console.log(`To revert everything: tidyfs undo ${summary.txId}`);
+        } finally {
+          await st.close?.();
+        }
       } finally {
         db.close();
       }
@@ -267,12 +273,16 @@ async function main(): Promise<void> {
       try {
         const plan = db.getPlan(txId);
         if (!plan) throw new Error(`Plan not found: ${txId}`);
-        const st = await LocalStore.create(plan.rootPath);
-        const exec = new Executor(db, st);
-        const summary = await exec.undo(txId);
-        const refreshed = await st.list({ ignoreTrash: true });
-        db.replaceStoreNodes(st.id, refreshed);
-        console.log(`Reverted ${summary.txId} (${summary.reverted} ops undone). Target restored.`);
+        const st = await openStore(plan.rootPath);
+        try {
+          const exec = new Executor(db, st);
+          const summary = await exec.undo(txId);
+          const refreshed = await st.list({ ignoreTrash: true });
+          db.replaceStoreNodes(st.id, refreshed);
+          console.log(`Reverted ${summary.txId} (${summary.reverted} ops undone). Target restored.`);
+        } finally {
+          await st.close?.();
+        }
       } finally {
         db.close();
       }
@@ -419,25 +429,26 @@ async function main(): Promise<void> {
     );
 
   program
-    .command('watch <dir>')
-    .description('Background daemon mode (open-source Hazel): auto-organize new files at 0 tokens with full undo')
+    .command('watch <target>')
+    .description('Background daemon: local fs.watch (Hazel) or remote low-frequency polling (e.g. my115:)')
     .option('--pack <name>', 'Domain pack: general | media', 'general')
     .option('-r, --rules <path>', 'Path to tidyfs.yaml rules file')
-    .option('--debounce <ms>', 'Debounce delay in milliseconds', '2500')
+    .option('--debounce <ms>', 'Local debounce delay in milliseconds', '2500')
+    .option('--interval <sec>', 'Remote polling interval in seconds (default 60s)', '60')
     .option('--sha1', 'Compute SHA1 for exact duplicate detection')
-    .action((dir: string, opts: { pack: string; rules?: string; debounce: string; sha1?: boolean }) => {
+    .action(async (target: string, opts: { pack: string; rules?: string; debounce: string; interval: string; sha1?: boolean }) => {
       const dbPath = program.opts<{ db?: string }>().db;
-      const handle = startWatcher({
-        dir,
+      const handle = await startWatcher({
+        target,
         dbPath,
         pack: opts.pack,
         rulesPath: opts.rules,
         debounceMs: Number(opts.debounce) || 2500,
+        intervalSec: Number(opts.interval) || 60,
         computeSha1: Boolean(opts.sha1),
       });
       process.on('SIGINT', () => {
-        handle.stop();
-        process.exit(0);
+        void handle.stop().finally(() => process.exit(0));
       });
     });
 

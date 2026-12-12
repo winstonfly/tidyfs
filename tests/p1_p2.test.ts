@@ -161,7 +161,7 @@ describe('tidyfs P1 & P2 features', () => {
     await writeFile(dir, 'invoice_2026.xlsx', 'xlsx');
 
     try {
-      const res = await runWatchCycle({ dir, dbPath, pack: 'general' });
+      const { result: res } = await runWatchCycle({ target: dir, dbPath, pack: 'general' });
       expect(res.txId).toBeDefined();
       expect(res.done).toBeGreaterThan(0);
       expect(await exists(dir, 'Documents/Docs/contract_2026.pdf')).toBe(true);
