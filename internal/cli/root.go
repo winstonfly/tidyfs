@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -38,6 +40,7 @@ func NewRootCmd() *cobra.Command {
 	}
 
 	root.AddCommand(
+		newInitCmd(),
 		newScanCmd(openDB),
 		newPlanCmd(openDB),
 		newDiffCmd(openDB),
@@ -48,6 +51,39 @@ func NewRootCmd() *cobra.Command {
 	)
 
 	return root
+}
+
+func newInitCmd() *cobra.Command {
+	var force bool
+
+	cmd := &cobra.Command{
+		Use:   "init [dir]",
+		Short: "Create a starter tidyfs.yaml declarative rule file (0 tokens)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := "."
+			if len(args) == 1 {
+				dir = args[0]
+			}
+			absDir, err := filepath.Abs(dir)
+			if err != nil {
+				return err
+			}
+			target := filepath.Join(absDir, planner.DefaultRuleFileName)
+			if !force {
+				if _, err := os.Stat(target); err == nil {
+					return fmt.Errorf("%s already exists (use --force to overwrite)", target)
+				}
+			}
+			if err := os.WriteFile(target, []byte(planner.DefaultRuleSetTemplate()), 0o644); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Created %s\n", target)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&force, "force", false, "Overwrite existing tidyfs.yaml")
+	return cmd
 }
 
 func newScanCmd(openDB func() (*db.DB, error)) *cobra.Command {
@@ -98,6 +134,7 @@ func newScanCmd(openDB func() (*db.DB, error)) *cobra.Command {
 
 func newPlanCmd(openDB func() (*db.DB, error)) *cobra.Command {
 	var pack string
+	var rulesPath string
 	var generateNFO bool
 	var noLLM bool
 	var autoScan bool
@@ -137,6 +174,22 @@ func newPlanCmd(openDB func() (*db.DB, error)) *cobra.Command {
 				}
 			}
 
+			var ruleSet *planner.RuleSet
+			effectiveRules := rulesPath
+			if effectiveRules == "" {
+				candidate := filepath.Join(st.Root(), planner.DefaultRuleFileName)
+				if _, statErr := os.Stat(candidate); statErr == nil {
+					effectiveRules = candidate
+				}
+			}
+			if effectiveRules != "" {
+				ruleSet, err = planner.LoadRuleSet(effectiveRules)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Loaded rules from %s\n", effectiveRules)
+			}
+
 			var llmCfg planner.LLMConfig
 			if !noLLM {
 				llmCfg = planner.LoadLLMConfigFromEnv()
@@ -148,6 +201,7 @@ func newPlanCmd(openDB func() (*db.DB, error)) *cobra.Command {
 				Pack:        pack,
 				Prompt:      prompt,
 				GenerateNFO: generateNFO,
+				RuleSet:     ruleSet,
 				LLM:         llmCfg,
 			}, nodes)
 			if err != nil {
@@ -173,6 +227,7 @@ func newPlanCmd(openDB func() (*db.DB, error)) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&pack, "pack", "general", "Domain pack to use: media, general")
+	cmd.Flags().StringVarP(&rulesPath, "rules", "r", "", "Path to declarative tidyfs.yaml rules file (auto-detected if present in target dir)")
 	cmd.Flags().BoolVar(&generateNFO, "nfo", true, "Generate Emby/Jellyfin .nfo metadata files (media pack)")
 	cmd.Flags().BoolVar(&noLLM, "no-llm", false, "Run deterministic rules only (disable LLM escalation)")
 	cmd.Flags().BoolVar(&autoScan, "rescan", false, "Force a fresh scan before planning")

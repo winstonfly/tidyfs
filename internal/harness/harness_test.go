@@ -160,7 +160,7 @@ func TestGeneralPackSHA1DedupAndUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assertExists(t, workDir, "Documents/invoice_2026.pdf", true)
+	assertExists(t, workDir, "Documents/Docs/invoice_2026.pdf", true)
 	assertExists(t, workDir, "Images/photo.png", true)
 	assertExists(t, workDir, ".tidyfs_trash/"+plan.TxID+"/invoice_2026_copy.pdf", true)
 
@@ -170,6 +170,76 @@ func TestGeneralPackSHA1DedupAndUndo(t *testing.T) {
 	assertExists(t, workDir, "invoice_2026.pdf", true)
 	assertExists(t, workDir, "invoice_2026_copy.pdf", true)
 	assertExists(t, workDir, "photo.png", true)
+	assertExists(t, workDir, "Documents", false)
+	assertExists(t, workDir, "Images", false)
+}
+
+func TestYAMLRuleSetOfficeDocsAndTopLevelProtection(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "tidyfs.db")
+
+	writeTestFile(t, workDir, "report.docx", "word-bytes")
+	writeTestFile(t, workDir, "budget.xlsx", "excel-bytes")
+	writeTestFile(t, workDir, "deck.pptx", "ppt-bytes")
+	writeTestFile(t, workDir, "spec.pdf", "pdf-bytes")
+	writeTestFile(t, workDir, "Screenshot-1211.png", "png-bytes")
+	writeTestFile(t, workDir, "DobiVersionTests/sample.mkv", "dv-sample")
+
+	rs, err := planner.ParseRuleSet([]byte(planner.DefaultRuleSetTemplate()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.NewLocalStore(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	nodes, err := st.List(ctx, store.ScanOptions{IgnoreTrash: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan, ops, report, err := planner.GeneratePlan(ctx, planner.Request{
+		StoreID:  st.ID(),
+		RootPath: st.Root(),
+		RuleSet:  rs,
+	}, nodes)
+	if err != nil || !report.OK() {
+		t.Fatalf("plan error=%v report=%+v", err, report)
+	}
+	if err := database.SavePlan(ctx, plan, ops); err != nil {
+		t.Fatal(err)
+	}
+
+	exec := harness.NewExecutor(database, st)
+	if _, err := exec.Apply(ctx, plan.TxID, harness.ApplyOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertExists(t, workDir, "Documents/Docs/report.docx", true)
+	assertExists(t, workDir, "Documents/Docs/spec.pdf", true)
+	assertExists(t, workDir, "Documents/Spreadsheets/budget.xlsx", true)
+	assertExists(t, workDir, "Documents/Slides/deck.pptx", true)
+	assertExists(t, workDir, "Images/Screenshots/Screenshot-1211.png", true)
+	// Existing subdirectory must remain untouched.
+	assertExists(t, workDir, "DobiVersionTests/sample.mkv", true)
+
+	if _, err := exec.Undo(ctx, plan.TxID); err != nil {
+		t.Fatal(err)
+	}
+	assertExists(t, workDir, "report.docx", true)
+	assertExists(t, workDir, "budget.xlsx", true)
+	assertExists(t, workDir, "deck.pptx", true)
+	assertExists(t, workDir, "spec.pdf", true)
+	assertExists(t, workDir, "Screenshot-1211.png", true)
+	assertExists(t, workDir, "DobiVersionTests/sample.mkv", true)
 	assertExists(t, workDir, "Documents", false)
 	assertExists(t, workDir, "Images", false)
 }

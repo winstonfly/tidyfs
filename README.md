@@ -19,11 +19,14 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 # Build
 go build -o tidyfs ./cmd/tidyfs
 
-# 1. Scan a directory into the local shadow DB
-./tidyfs scan /path/to/messy-folder
+# 0. (Optional) Generate a customizable 0-token tidyfs.yaml rule file
+./tidyfs init /path/to/messy-folder
 
-# 2. Generate a plan (rule-based or AI-assisted)
-./tidyfs plan /path/to/messy-folder "Organize movies with clean names and NFO" --pack media
+# 1. Scan a directory into the local shadow DB (add --sha1 for exact dedup)
+./tidyfs scan /path/to/messy-folder --sha1
+
+# 2. Generate a plan (auto-loads tidyfs.yaml if present, or use --pack media|general)
+./tidyfs plan /path/to/messy-folder
 
 # 3. Inspect the diff
 ./tidyfs diff <tx_id>
