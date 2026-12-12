@@ -1,0 +1,259 @@
+#!/usr/bin/env node
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import * as readline from 'node:readline/promises';
+import { Command } from 'commander';
+import { render } from 'ink';
+import React from 'react';
+import { TidyDB } from './db/sqlite.js';
+import { formatDiff } from './harness/diff.js';
+import { Executor, gcTrash } from './harness/executor.js';
+import { loadLLMConfigFromEnv } from './planner/llm.js';
+import { generatePlan } from './planner/planner.js';
+import { DEFAULT_RULE_FILE_NAME, defaultRuleSetTemplate, loadRuleSet } from './planner/rules.js';
+import { LocalStore, TRASH_DIR_NAME } from './store/local.js';
+import { App } from './tui/App.js';
+
+const SUBCOMMANDS = new Set(['init', 'scan', 'plan', 'diff', 'apply', 'log', 'undo', 'gc', 'help']);
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const firstArg = args[0];
+
+  // Mode A: Claude-style interactive TUI when invoked as `tidyfs` or `tidyfs <dir>`
+  const isHelpOrVersion = args.includes('-h') || args.includes('--help') || args.includes('-V') || args.includes('--version');
+  if (!isHelpOrVersion && (!firstArg || (!firstArg.startsWith('-') && !SUBCOMMANDS.has(firstArg)))) {
+    const targetDir = firstArg || process.cwd();
+    const { waitUntilExit } = render(React.createElement(App, { targetDir }));
+    await waitUntilExit();
+    return;
+  }
+
+  // Mode B: Scriptable subcommands
+  const program = new Command();
+  program
+    .name('tidyfs')
+    .description('AI-powered, Git-like reversible file organizer & sync harness')
+    .version('0.1.0')
+    .option('--db <path>', 'Path to SQLite state database (default ~/.tidyfs/tidyfs.db)');
+
+  const getDb = (): TidyDB => {
+    const opts = program.opts<{ db?: string }>();
+    return new TidyDB(opts.db);
+  };
+
+  program
+    .command('init [dir]')
+    .description('Create a starter tidyfs.yaml declarative rule file (0 tokens)')
+    .option('-f, --force', 'Overwrite existing tidyfs.yaml')
+    .action(async (dir = '.', opts: { force?: boolean }) => {
+      const target = path.join(path.resolve(dir), DEFAULT_RULE_FILE_NAME);
+      if (!opts.force) {
+        const exists = await fs
+          .stat(target)
+          .then(() => true)
+          .catch(() => false);
+        if (exists) throw new Error(`${target} already exists (use --force to overwrite)`);
+      }
+      await fs.writeFile(target, defaultRuleSetTemplate(), 'utf8');
+      console.log(`Created ${target}`);
+    });
+
+  program
+    .command('scan <dir>')
+    .description('Scan a directory into the local SQLite Shadow FS')
+    .option('--sha1', 'Compute SHA1 hashes for exact duplicate detection')
+    .action(async (dir: string, opts: { sha1?: boolean }) => {
+      const st = await LocalStore.create(dir);
+      const db = getDb();
+      try {
+        const nodes = await st.list({ computeSha1: Boolean(opts.sha1), ignoreTrash: true });
+        db.replaceStoreNodes(st.id, nodes);
+        const files = nodes.filter((n) => !n.isDir).length;
+        const dirs = nodes.filter((n) => n.isDir).length;
+        console.log(`Scanned ${st.root} -> ${files} files, ${dirs} dirs stored in Shadow FS`);
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('plan <dir> [instruction]')
+    .description('Generate a validated change plan from Shadow FS without touching real files')
+    .option('--pack <name>', 'Domain pack: general | media', 'general')
+    .option('-r, --rules <path>', 'Path to declarative tidyfs.yaml rules file')
+    .option('--no-nfo', 'Disable Emby/Jellyfin .nfo generation (media pack)')
+    .option('--no-llm', 'Run deterministic rules only')
+    .option('--rescan', 'Force a fresh scan before planning')
+    .action(
+      async (
+        dir: string,
+        instruction = '',
+        opts: { pack: string; rules?: string; nfo: boolean; llm: boolean; rescan?: boolean },
+      ) => {
+        const st = await LocalStore.create(dir);
+        const db = getDb();
+        try {
+          let nodes = db.listNodes(st.id);
+          if (nodes.length === 0 || opts.rescan) {
+            nodes = await st.list({ ignoreTrash: true });
+            db.replaceStoreNodes(st.id, nodes);
+          }
+
+          let rulePath = opts.rules;
+          if (!rulePath) {
+            const candidate = path.join(st.root, DEFAULT_RULE_FILE_NAME);
+            const exists = await fs
+              .stat(candidate)
+              .then(() => true)
+              .catch(() => false);
+            if (exists) rulePath = candidate;
+          }
+          const ruleSet = rulePath ? await loadRuleSet(rulePath) : undefined;
+          if (rulePath) console.log(`Loaded rules from ${rulePath}`);
+
+          const result = await generatePlan(
+            {
+              storeId: st.id,
+              rootPath: st.root,
+              pack: opts.pack,
+              prompt: instruction,
+              generateNfo: opts.nfo,
+              ruleSet,
+              llm: opts.llm ? loadLLMConfigFromEnv() : undefined,
+            },
+            nodes,
+          );
+
+          if (!result.report.ok) {
+            for (const e of result.report.errors) console.error(`VALIDATION ERROR: ${e}`);
+            process.exitCode = 1;
+            return;
+          }
+
+          db.savePlan(result.plan, result.ops);
+          process.stdout.write(formatDiff(result.plan, result.ops));
+          if (result.ops.length > 0) {
+            console.log(`\nNext step: tidyfs apply ${result.plan.txId}`);
+          }
+        } finally {
+          db.close();
+        }
+      },
+    );
+
+  program
+    .command('diff <tx_id>')
+    .description('Preview a saved plan as a Git-like diff')
+    .action((txId: string) => {
+      const db = getDb();
+      try {
+        const plan = db.getPlan(txId);
+        if (!plan) throw new Error(`Plan not found: ${txId}`);
+        const ops = db.getOps(txId);
+        process.stdout.write(formatDiff(plan, ops));
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('apply <tx_id>')
+    .description('Execute a validated plan and journal every op for rollback')
+    .option('--min-confidence <n>', 'Skip ops below this confidence threshold', '0')
+    .option('--resume', 'Resume a partially applied or failed transaction')
+    .option('-y, --yes', 'Apply without interactive confirmation')
+    .action(async (txId: string, opts: { minConfidence: string; resume?: boolean; yes?: boolean }) => {
+      const db = getDb();
+      try {
+        const plan = db.getPlan(txId);
+        if (!plan) throw new Error(`Plan not found: ${txId}`);
+        const ops = db.getOps(txId);
+
+        if (!opts.yes) {
+          process.stdout.write(formatDiff(plan, ops));
+          const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+          const ans = (await rl.question(`\nApply ${ops.length} ops to ${plan.rootPath}? [y/N]: `)).trim().toLowerCase();
+          rl.close();
+          if (ans !== 'y' && ans !== 'yes') {
+            console.log('Aborted.');
+            return;
+          }
+        }
+
+        const st = await LocalStore.create(plan.rootPath);
+        const exec = new Executor(db, st);
+        const summary = await exec.apply(txId, {
+          minConfidence: Number(opts.minConfidence) || 0,
+          resume: Boolean(opts.resume),
+        });
+
+        const refreshed = await st.list({ ignoreTrash: true });
+        db.replaceStoreNodes(st.id, refreshed);
+
+        console.log(`Applied ${summary.txId}: done=${summary.done} skipped=${summary.skipped} failed=${summary.failed}`);
+        console.log(`To revert everything: tidyfs undo ${summary.txId}`);
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('log')
+    .description('List past plans and transactions (like git log)')
+    .option('-n, --limit <n>', 'Maximum number of transactions to show', '20')
+    .action((opts: { limit: string }) => {
+      const db = getDb();
+      try {
+        const plans = db.listPlans(Number(opts.limit) || 20);
+        if (plans.length === 0) {
+          console.log('No transactions found.');
+          return;
+        }
+        for (const p of plans) {
+          console.log(
+            `${p.txId.padEnd(12)}  ${(`[${p.status}]`).padEnd(10)}  pack=${p.pack.padEnd(8)}  ${p.createdAt.slice(0, 19).replace('T', ' ')}  ${p.rootPath}`,
+          );
+        }
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('undo <tx_id>')
+    .description('Roll back an applied transaction completely')
+    .action(async (txId: string) => {
+      const db = getDb();
+      try {
+        const plan = db.getPlan(txId);
+        if (!plan) throw new Error(`Plan not found: ${txId}`);
+        const st = await LocalStore.create(plan.rootPath);
+        const exec = new Executor(db, st);
+        const summary = await exec.undo(txId);
+        const refreshed = await st.list({ ignoreTrash: true });
+        db.replaceStoreNodes(st.id, refreshed);
+        console.log(`Reverted ${summary.txId} (${summary.reverted} ops undone). Target restored.`);
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('gc <dir>')
+    .description('Permanently purge quarantined files inside /.tidyfs_trash')
+    .option('--older-than-hours <n>', 'Only purge trash older than N hours (0 purges all)', '0')
+    .action(async (dir: string, opts: { olderThanHours: string }) => {
+      const st = await LocalStore.create(dir);
+      const hours = Number(opts.olderThanHours) || 0;
+      const removed = await gcTrash(st.root, hours * 3600 * 1000);
+      console.log(`Purged ${removed} quarantined transaction folder(s) under ${st.root}/${TRASH_DIR_NAME}`);
+    });
+
+  await program.parseAsync(process.argv);
+}
+
+main().catch((err: unknown) => {
+  console.error('Error:', err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

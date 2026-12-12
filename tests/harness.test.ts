@@ -1,0 +1,147 @@
+import * as fs from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { TidyDB } from '../src/db/sqlite.js';
+import { Executor } from '../src/harness/executor.js';
+import { generatePlan } from '../src/planner/planner.js';
+import { defaultRuleSetTemplate, parseRuleSet } from '../src/planner/rules.js';
+import { LocalStore } from '../src/store/local.js';
+
+async function mkTempDir(): Promise<string> {
+  return fs.mkdtemp(path.join(tmpdir(), 'tidyfs-test-'));
+}
+
+async function writeFile(root: string, rel: string, content: string): Promise<void> {
+  const full = path.join(root, rel);
+  await fs.mkdir(path.dirname(full), { recursive: true });
+  await fs.writeFile(full, content, 'utf8');
+}
+
+async function exists(root: string, rel: string): Promise<boolean> {
+  try {
+    await fs.stat(path.join(root, rel));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe('tidyfs Harness end-to-end', () => {
+  it('organizes media with paired subtitles, NFO, dedup quarantine, and full undo', async () => {
+    const workDir = await mkTempDir();
+    const dbDir = await mkTempDir();
+    const dbPath = path.join(dbDir, 'tidyfs.db');
+
+    await writeFile(workDir, 'The.Wandering.Earth.II.2023.2160p.WEB-DL.mkv', '4k-video');
+    await writeFile(workDir, 'The.Wandering.Earth.II.2023.2160p.WEB-DL.zh.ass', 'zh-sub');
+    await writeFile(workDir, 'The.Wandering.Earth.II.2023.1080p.mp4', '1080p-dup');
+    await writeFile(workDir, 'Three.Body.S01E05.1080p.mkv', 'tv-ep5');
+
+    const st = await LocalStore.create(workDir);
+    const db = new TidyDB(dbPath);
+    try {
+      const nodes = await st.list({ ignoreTrash: true });
+      db.replaceStoreNodes(st.id, nodes);
+
+      const { plan, ops, report } = await generatePlan(
+        {
+          storeId: st.id,
+          rootPath: st.root,
+          pack: 'media',
+          prompt: 'Organize movies and TV',
+          generateNfo: true,
+        },
+        nodes,
+      );
+      expect(report.ok).toBe(true);
+      db.savePlan(plan, ops);
+
+      const exec = new Executor(db, st);
+      const applyRes = await exec.apply(plan.txId);
+      expect(applyRes.failed).toBe(0);
+      expect(applyRes.done).toBeGreaterThan(0);
+
+      expect(await exists(workDir, 'Movies/The Wandering Earth II (2023)/The Wandering Earth II (2023) - 2160p.mkv')).toBe(true);
+      expect(await exists(workDir, 'Movies/The Wandering Earth II (2023)/The Wandering Earth II (2023) - 2160p.zh.ass')).toBe(true);
+      expect(await exists(workDir, 'Movies/The Wandering Earth II (2023)/The Wandering Earth II (2023) - 2160p.nfo')).toBe(true);
+      expect(await exists(workDir, 'TV/Three Body/Season 01/Three Body - S01E05.mkv')).toBe(true);
+      expect(await exists(workDir, `.tidyfs_trash/${plan.txId}/The.Wandering.Earth.II.2023.1080p.mp4`)).toBe(true);
+
+      const undoRes = await exec.undo(plan.txId);
+      expect(undoRes.reverted).toBe(applyRes.done);
+
+      expect(await exists(workDir, 'The.Wandering.Earth.II.2023.2160p.WEB-DL.mkv')).toBe(true);
+      expect(await exists(workDir, 'The.Wandering.Earth.II.2023.2160p.WEB-DL.zh.ass')).toBe(true);
+      expect(await exists(workDir, 'The.Wandering.Earth.II.2023.1080p.mp4')).toBe(true);
+      expect(await exists(workDir, 'Three.Body.S01E05.1080p.mkv')).toBe(true);
+      expect(await exists(workDir, 'Movies')).toBe(false);
+      expect(await exists(workDir, 'TV')).toBe(false);
+      expect(await exists(workDir, '.tidyfs_trash')).toBe(false);
+    } finally {
+      db.close();
+      await fs.rm(workDir, { recursive: true, force: true });
+      await fs.rm(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  it('applies YAML office doc rules, SHA1 dedup, top-level subdir protection, and undo', async () => {
+    const workDir = await mkTempDir();
+    const dbDir = await mkTempDir();
+    const dbPath = path.join(dbDir, 'tidyfs.db');
+
+    await writeFile(workDir, 'report.docx', 'word-doc');
+    await writeFile(workDir, 'budget.xlsx', 'excel-sheet');
+    await writeFile(workDir, 'deck.pptx', 'ppt-deck');
+    await writeFile(workDir, 'spec.pdf', 'same-pdf-bytes');
+    await writeFile(workDir, 'spec_copy.pdf', 'same-pdf-bytes');
+    await writeFile(workDir, 'Screenshot-1211.png', 'png-shot');
+    await writeFile(workDir, 'DobiVersionTests/sample.mkv', 'dv-sample');
+
+    const ruleSet = parseRuleSet(defaultRuleSetTemplate());
+    const st = await LocalStore.create(workDir);
+    const db = new TidyDB(dbPath);
+    try {
+      const nodes = await st.list({ computeSha1: true, ignoreTrash: true });
+      const { plan, ops, report } = await generatePlan(
+        {
+          storeId: st.id,
+          rootPath: st.root,
+          prompt: '',
+          ruleSet,
+        },
+        nodes,
+      );
+      expect(report.ok).toBe(true);
+      db.savePlan(plan, ops);
+
+      const exec = new Executor(db, st);
+      await exec.apply(plan.txId);
+
+      expect(await exists(workDir, 'Documents/Docs/report.docx')).toBe(true);
+      expect(await exists(workDir, 'Documents/Docs/spec.pdf')).toBe(true);
+      expect(await exists(workDir, 'Documents/Spreadsheets/budget.xlsx')).toBe(true);
+      expect(await exists(workDir, 'Documents/Slides/deck.pptx')).toBe(true);
+      expect(await exists(workDir, 'Images/Screenshots/Screenshot-1211.png')).toBe(true);
+      expect(await exists(workDir, `.tidyfs_trash/${plan.txId}/spec_copy.pdf`)).toBe(true);
+      // Subdirectory must remain untouched
+      expect(await exists(workDir, 'DobiVersionTests/sample.mkv')).toBe(true);
+
+      await exec.undo(plan.txId);
+
+      expect(await exists(workDir, 'report.docx')).toBe(true);
+      expect(await exists(workDir, 'budget.xlsx')).toBe(true);
+      expect(await exists(workDir, 'deck.pptx')).toBe(true);
+      expect(await exists(workDir, 'spec.pdf')).toBe(true);
+      expect(await exists(workDir, 'spec_copy.pdf')).toBe(true);
+      expect(await exists(workDir, 'Screenshot-1211.png')).toBe(true);
+      expect(await exists(workDir, 'DobiVersionTests/sample.mkv')).toBe(true);
+      expect(await exists(workDir, 'Documents')).toBe(false);
+      expect(await exists(workDir, 'Images')).toBe(false);
+    } finally {
+      db.close();
+      await fs.rm(workDir, { recursive: true, force: true });
+      await fs.rm(dbDir, { recursive: true, force: true });
+    }
+  });
+});

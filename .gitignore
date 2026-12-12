@@ -1,8 +1,7 @@
-# Binaries
-/tidyfs
-*.exe
-*.out
-*.test
+# Node / TS
+node_modules/
+dist/
+*.tsbuildinfo
 
 # Local state & DB
 .tidyfs/

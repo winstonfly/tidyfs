@@ -2,7 +2,7 @@
 
 > **AI-powered, Git-like reversible file organizer & cloud sync harness.**
 >
-> Core principle: **AI proposes structured plans; the deterministic Go Harness validates, executes with rate/safety guardrails, logs every mutation, and guarantees one-command rollback.**
+> Core principle: **AI and declarative YAML rules propose structured plans; the deterministic TypeScript + SQLite Harness validates, executes with rate/safety guardrails, logs every mutation, and guarantees one-command rollback.**
 
 ---
 
@@ -15,7 +15,8 @@ Managing large personal file collections across local disks, NAS, 115 Cloud, and
 3. **Opaque, slow cloud transfers**: Tools like `rclone` lack persistent resumable queues, bottleneck observability, rapid-upload pipelines (e.g., 115 SHA1 + 128KB instant upload), and adaptive anti-risk throttling.
 
 `tidyfs` solves this by combining:
-- **Deterministic Harness (Go + SQLite)**: Shadow FS snapshot, `Plan → Diff → Apply → Undo` lifecycle, zero hard-deletes (quarantine trash), batch coalescing, and rate-limited execution.
+- **Deterministic Harness (TypeScript + Node native `node:sqlite`)**: Shadow FS snapshot, `Plan → Diff → Apply → Undo` lifecycle, zero hard-deletes (quarantine trash), batch coalescing, and rate-limited execution.
+- **Claude-style Interactive TUI (React Ink)**: Direct `tidyfs <dir>` launches an interactive terminal REPL with inline Diff approval cards and slash commands, alongside scriptable subcommands.
 - **Probabilistic Planner (Rules + LLM Agent)**: Rule-first fast path (0 tokens) + directory-bundle LLM reasoning with mandatory tool verification (e.g., TMDB lookup, media header inspection).
 - **Unified Storage VFS**: Supports both path-based (`Local`, `S3`, `WebDAV`) and ID-based (`115`, `Google Drive`) backends through explicit capability flags.
 
@@ -25,7 +26,7 @@ Managing large personal file collections across local disks, NAS, 115 Cloud, and
 
 ```text
 ┌────────────────────────────────────────────────────────────────┐
-│  Interfaces:   CLI / TUI (Bubble Tea) │ Embedded Web UI │ MCP  │
+│  Interfaces:   Claude-style Ink TUI │ Scriptable CLI │ MCP     │
 └───────────────────────────────┬────────────────────────────────┘
                                 │
 ┌───────────────────────────────▼────────────────────────────────┐
@@ -36,7 +37,7 @@ Managing large personal file collections across local disks, NAS, 115 Cloud, and
 └───────────────────────────────┬────────────────────────────────┘
                                 │ Structured Plan (DAG of Ops)
 ┌───────────────────────────────▼────────────────────────────────┐
-│  Harness Engine (Go + SQLite):                                 │
+│  Harness Engine (TypeScript + node:sqlite):                    │
 │   ├─ Shadow FS (local SQLite tree snapshot, zero remote cost)  │
 │   ├─ Validator (conflict check, boundary guard, no hard delete)│
 │   ├─ Executor (DAG topological order, $ref resolution, retry)  │
@@ -87,7 +88,7 @@ Managing large personal file collections across local disks, NAS, 115 Cloud, and
 
 ## 4. SQLite Data Model
 
-Pure-Go SQLite (`modernc.org/sqlite`, zero CGO for effortless cross-compilation):
+Node.js built-in `node:sqlite` (`DatabaseSync`, zero native compilation):
 
 | Table | Purpose | Key Columns |
 | :--- | :--- | :--- |
