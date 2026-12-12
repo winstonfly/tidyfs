@@ -8,13 +8,14 @@ import React from 'react';
 import { TidyDB } from './db/sqlite.js';
 import { formatDiff } from './harness/diff.js';
 import { Executor, gcTrash } from './harness/executor.js';
+import { distillFromPlan, distillFromPrompt } from './planner/distill.js';
 import { loadLLMConfigFromEnv } from './planner/llm.js';
 import { generatePlan } from './planner/planner.js';
 import { DEFAULT_RULE_FILE_NAME, defaultRuleSetTemplate, loadRuleSet } from './planner/rules.js';
 import { LocalStore, TRASH_DIR_NAME } from './store/local.js';
 import { App } from './tui/App.js';
 
-const SUBCOMMANDS = new Set(['init', 'scan', 'plan', 'diff', 'apply', 'log', 'undo', 'gc', 'help']);
+const SUBCOMMANDS = new Set(['init', 'scan', 'plan', 'diff', 'apply', 'log', 'undo', 'gc', 'distill', 'help']);
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -236,6 +237,47 @@ async function main(): Promise<void> {
         console.log(`Reverted ${summary.txId} (${summary.reverted} ops undone). Target restored.`);
       } finally {
         db.close();
+      }
+    });
+
+  program
+    .command('distill <dir> [instruction]')
+    .description('Distill natural language (via AI) or a past plan into 0-token tidyfs.yaml rules')
+    .option('--from-tx <tx_id>', 'Distill deterministically from a saved transaction ID (0 tokens)')
+    .option('-w, --write', 'Write generated YAML directly to <dir>/tidyfs.yaml')
+    .action(async (dir: string, instruction = '', opts: { fromTx?: string; write?: boolean }) => {
+      const st = await LocalStore.create(dir);
+      const yamlPath = path.join(st.root, DEFAULT_RULE_FILE_NAME);
+      const existingYaml = await fs.readFile(yamlPath, 'utf8').catch(() => undefined);
+
+      let result;
+      if (opts.fromTx) {
+        const db = getDb();
+        try {
+          const ops = db.getOps(opts.fromTx);
+          if (ops.length === 0) throw new Error(`No ops found for transaction ${opts.fromTx}`);
+          result = await distillFromPlan({ ops, existingYaml });
+        } finally {
+          db.close();
+        }
+      } else if (instruction.trim()) {
+        const nodes = await st.list({ ignoreTrash: true });
+        result = await distillFromPrompt({
+          instruction,
+          nodes,
+          existingYaml,
+          llm: loadLLMConfigFromEnv(),
+        });
+      } else {
+        throw new Error('Provide either a natural-language [instruction] or --from-tx <tx_id>');
+      }
+
+      if (opts.write) {
+        await fs.writeFile(yamlPath, result.yaml, 'utf8');
+        console.log(`Saved ${result.ruleCount} rules (${result.source}) to ${yamlPath}`);
+      } else {
+        process.stdout.write(result.yaml);
+        console.log(`\n# Preview only (${result.ruleCount} rules, source=${result.source}). Add --write to save to ${yamlPath}`);
       }
     });
 

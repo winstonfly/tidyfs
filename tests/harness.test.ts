@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { TidyDB } from '../src/db/sqlite.js';
 import { Executor } from '../src/harness/executor.js';
+import { distillFromPlan } from '../src/planner/distill.js';
 import { generatePlan } from '../src/planner/planner.js';
 import { defaultRuleSetTemplate, parseRuleSet } from '../src/planner/rules.js';
 import { LocalStore } from '../src/store/local.js';
@@ -191,6 +192,46 @@ describe('tidyfs Harness end-to-end', () => {
       db.close();
       await fs.rm(workDir, { recursive: true, force: true });
       await fs.rm(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  it('distills a reviewed plan with excluded ops into reusable 0-token tidyfs.yaml', async () => {
+    const workDir = await mkTempDir();
+    await writeFile(workDir, 'notes.docx', 'doc');
+    await writeFile(workDir, 'keep_passport.jpg', 'img');
+    await writeFile(workDir, 'other.jpg', 'img2');
+
+    const st = await LocalStore.create(workDir);
+    try {
+      const nodes = await st.list({ ignoreTrash: true });
+      const { ops } = await generatePlan(
+        { storeId: st.id, rootPath: st.root, pack: 'general', prompt: '' },
+        nodes,
+      );
+
+      const excludedOp = ops.find((o) => o.kind === 'move' && o.payloadJson.includes('keep_passport.jpg'));
+      expect(excludedOp).toBeDefined();
+
+      const distilled = await distillFromPlan({
+        ops,
+        excludedOpIds: new Set([excludedOp!.opId]),
+      });
+
+      expect(distilled.ruleCount).toBeGreaterThanOrEqual(2);
+      expect(distilled.yaml).toContain('keep_passport.jpg');
+
+      // Re-run plan using the distilled YAML and confirm 0-token reproduction
+      const parsed = parseRuleSet(distilled.yaml);
+      const replay = await generatePlan(
+        { storeId: st.id, rootPath: st.root, prompt: '', ruleSet: parsed },
+        nodes,
+      );
+      expect(replay.report.ok).toBe(true);
+      expect(replay.ops.some((o) => o.payloadJson.includes('keep_passport.jpg'))).toBe(false);
+      expect(replay.ops.some((o) => o.payloadJson.includes('other.jpg'))).toBe(true);
+      expect(replay.ops.some((o) => o.payloadJson.includes('notes.docx'))).toBe(true);
+    } finally {
+      await fs.rm(workDir, { recursive: true, force: true });
     }
   });
 });

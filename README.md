@@ -26,6 +26,7 @@ node dist/index.js ~/Downloads
 node dist/index.js init ~/Downloads
 node dist/index.js scan ~/Downloads --sha1
 node dist/index.js plan ~/Downloads
+node dist/index.js distill ~/Downloads "Put planning docs in /Work and ignore DobiVersionTests" --write
 node dist/index.js apply <tx_id>
 node dist/index.js log
 node dist/index.js undo <tx_id>

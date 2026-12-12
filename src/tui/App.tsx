@@ -7,6 +7,7 @@ import type { OpRecord, PlanRecord } from '../db/sqlite.js';
 import { TidyDB } from '../db/sqlite.js';
 import { buildDiffLines, type DiffLine } from '../harness/diff.js';
 import { Executor, type OpProgressEvent } from '../harness/executor.js';
+import { distillFromPlan, distillFromPrompt, type DistillResult } from '../planner/distill.js';
 import { isLLMEnabled, loadLLMConfigFromEnv } from '../planner/llm.js';
 import { generatePlan } from '../planner/planner.js';
 import { DEFAULT_RULE_FILE_NAME, defaultRuleSetTemplate, loadRuleSet } from '../planner/rules.js';
@@ -17,6 +18,7 @@ const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', 
 
 const SLASH_COMMANDS = [
   { cmd: '/plan', desc: 'Generate a reversible change plan (0-token rules + optional AI)' },
+  { cmd: '/distill', desc: 'Distill natural language (or latest plan) into 0-token tidyfs.yaml' },
   { cmd: '/scan', desc: 'Rescan target directory into Shadow FS (add --sha1 for dedup)' },
   { cmd: '/pack', desc: 'Switch domain pack: /pack general | /pack media' },
   { cmd: '/init', desc: 'Create starter tidyfs.yaml rules in target directory' },
@@ -88,10 +90,11 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
   const [timeline, setTimeline] = useState<TimelineItem[]>([]);
   const [liveExec, setLiveExec] = useState<LiveExecution | null>(null);
 
-  // Interactive approval / op-toggle state
+  // Interactive approval / op-toggle / yaml-distill state
   const [pending, setPending] = useState<PendingPlan | null>(null);
-  const [uiMode, setUiMode] = useState<'input' | 'approve' | 'review'>('input');
-  const [menuIdx, setMenuIdx] = useState(0); // 0=Apply, 1=Review & toggle, 2=Cancel
+  const [pendingYaml, setPendingYaml] = useState<DistillResult | null>(null);
+  const [uiMode, setUiMode] = useState<'input' | 'approve' | 'review' | 'approve-yaml'>('input');
+  const [menuIdx, setMenuIdx] = useState(0); // 0=Apply, 1=Review & toggle, 2=Distill YAML, 3=Cancel
   const [reviewCursor, setReviewCursor] = useState(0);
   const [excludedIds, setExcludedIds] = useState<Set<string>>(new Set());
   const [expandDiff, setExpandDiff] = useState(false);
@@ -254,16 +257,118 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     }
   };
 
-  // Keyboard handling for Claude-style Approval Menu & Op Toggle Review
+  const triggerDistillFromPending = async (target: PendingPlan, excluded: Set<string>): Promise<void> => {
+    setBusy(true);
+    setBusyLabel('Distilling plan into tidyfs.yaml...');
+    try {
+      const yamlPath = path.join(resolvedRoot, DEFAULT_RULE_FILE_NAME);
+      const existingYaml = await fs.readFile(yamlPath, 'utf8').catch(() => undefined);
+      const res = await distillFromPlan({
+        ops: target.ops,
+        excludedOpIds: excluded,
+        existingYaml,
+      });
+      setPendingYaml(res);
+      setUiMode('approve-yaml');
+    } catch (err: unknown) {
+      pushItem({
+        kind: 'tool',
+        tool: 'Distill',
+        args: target.plan.txId,
+        lines: [err instanceof Error ? err.message : String(err)],
+        status: 'err',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const triggerDistillFromPrompt = async (instruction: string): Promise<void> => {
+    setBusy(true);
+    setBusyLabel('Distilling instruction into 0-token tidyfs.yaml...');
+    try {
+      const st = await LocalStore.create(resolvedRoot);
+      const db = new TidyDB(dbPath);
+      let nodes = db.listNodes(st.id);
+      if (nodes.length === 0) {
+        nodes = await st.list({ ignoreTrash: true });
+        db.replaceStoreNodes(st.id, nodes);
+      }
+      db.close();
+
+      const yamlPath = path.join(resolvedRoot, DEFAULT_RULE_FILE_NAME);
+      const existingYaml = await fs.readFile(yamlPath, 'utf8').catch(() => undefined);
+      const res = await distillFromPrompt({
+        instruction,
+        nodes,
+        existingYaml,
+        llm: llmCfg,
+      });
+      setPendingYaml(res);
+      setUiMode('approve-yaml');
+    } catch (err: unknown) {
+      pushItem({
+        kind: 'tool',
+        tool: 'Distill',
+        args: 'prompt',
+        lines: [err instanceof Error ? err.message : String(err)],
+        status: 'err',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Keyboard handling for Claude-style Approval Menu, Op Toggle Review, and YAML Distill Approval
   useInput(
     (ch, key) => {
-      if (!pending || busy) return;
+      if (busy) return;
+
+      if (uiMode === 'approve-yaml' && pendingYaml) {
+        if (ch === 'y' || ch === 'Y' || key.return) {
+          const yamlPath = path.join(resolvedRoot, DEFAULT_RULE_FILE_NAME);
+          void fs
+            .writeFile(yamlPath, pendingYaml.yaml, 'utf8')
+            .then(() => {
+              setFileStats((prev) => ({ ...prev, hasYaml: true }));
+              pushItem({
+                kind: 'tool',
+                tool: 'Distill',
+                args: yamlPath,
+                lines: [
+                  `Saved ${pendingYaml.ruleCount} deterministic rules (${pendingYaml.source}). Future /plan runs use 0 tokens!`,
+                ],
+                status: 'ok',
+              });
+              setPendingYaml(null);
+              setUiMode(pending ? 'approve' : 'input');
+            })
+            .catch((err: unknown) => {
+              pushItem({
+                kind: 'tool',
+                tool: 'Distill',
+                args: yamlPath,
+                lines: [err instanceof Error ? err.message : String(err)],
+                status: 'err',
+              });
+              setPendingYaml(null);
+              setUiMode('input');
+            });
+        } else if (ch === 'n' || ch === 'N' || key.escape) {
+          setPendingYaml(null);
+          setUiMode(pending ? 'approve' : 'input');
+          pushItem({ kind: 'hint', text: 'Discarded distilled YAML draft.' });
+        }
+        return;
+      }
+
+      if (!pending) return;
 
       if (uiMode === 'approve') {
         if (key.upArrow) {
-          setMenuIdx((i) => (i + 2) % 3);
+          setMenuIdx((i) => (i + 3) % 4);
         } else if (key.downArrow) {
-          setMenuIdx((i) => (i + 1) % 3);
+          setMenuIdx((i) => (i + 1) % 4);
         } else if (key.tab) {
           setExpandDiff((v) => !v);
         } else if (ch === '1' || ch === 'y' || ch === 'Y') {
@@ -271,7 +376,9 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
         } else if (ch === '2') {
           setReviewCursor(0);
           setUiMode('review');
-        } else if (ch === '3' || ch === 'n' || ch === 'N' || key.escape) {
+        } else if (ch === '3' || ch === 's' || ch === 'S') {
+          void triggerDistillFromPending(pending, excludedIds);
+        } else if (ch === '4' || ch === 'n' || ch === 'N' || key.escape) {
           pushItem({ kind: 'hint', text: `Cancelled draft ${pending.plan.txId}. Refine your prompt or edit tidyfs.yaml.` });
           setPending(null);
           setExcludedIds(new Set());
@@ -281,6 +388,8 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
           else if (menuIdx === 1) {
             setReviewCursor(0);
             setUiMode('review');
+          } else if (menuIdx === 2) {
+            void triggerDistillFromPending(pending, excludedIds);
           } else {
             pushItem({ kind: 'hint', text: `Cancelled draft ${pending.plan.txId}.` });
             setPending(null);
@@ -595,6 +704,26 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       return;
     }
 
+    if (text.startsWith('/distill')) {
+      const instruction = text.slice('/distill'.length).trim();
+      if (!instruction) {
+        // Distill from the latest saved plan if no natural-language prompt was provided
+        const db = new TidyDB(dbPath);
+        const latest = db.listPlans(5).find((p) => p.rootPath === resolvedRoot);
+        if (!latest) {
+          db.close();
+          pushItem({ kind: 'hint', text: 'Usage: /distill <natural language rules> (or run /plan first)' });
+          return;
+        }
+        const ops = db.getOps(latest.txId);
+        db.close();
+        await triggerDistillFromPending({ plan: latest, ops, diffLines: buildDiffLines(ops) }, new Set());
+        return;
+      }
+      await triggerDistillFromPrompt(instruction);
+      return;
+    }
+
     if (text.startsWith('/plan')) {
       await runPlan(text.slice('/plan'.length).trim(), pack);
       return;
@@ -761,13 +890,39 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
           {[
             `1. Yes, apply ${selectedCount} file ops (reversible via /undo)`,
             `2. Review & toggle individual ops (Space to include/exclude)`,
-            `3. No, cancel and refine`,
+            `3. Distill this plan into tidyfs.yaml (0-token reuse)`,
+            `4. No, cancel and refine`,
           ].map((label, idx) => (
             <Text key={idx} color={menuIdx === idx ? BRAND : undefined} bold={menuIdx === idx}>
               {menuIdx === idx ? '❯ ' : '  '}
               {label}
             </Text>
           ))}
+        </Box>
+      )}
+
+      {/* Distilled YAML Preview & Approval Card */}
+      {pendingYaml && uiMode === 'approve-yaml' && (
+        <Box borderStyle="round" borderColor="green" paddingX={1} flexDirection="column" marginBottom={1}>
+          <Text bold color="green">
+            Distilled tidyfs.yaml ({pendingYaml.ruleCount} rules · source={pendingYaml.source})
+          </Text>
+          <Box flexDirection="column" marginY={1}>
+            {pendingYaml.yaml
+              .split('\n')
+              .slice(0, 24)
+              .map((line, idx) => (
+                <Text key={idx} dimColor={line.startsWith('#')}>
+                  {line}
+                </Text>
+              ))}
+            {pendingYaml.yaml.split('\n').length > 24 && (
+              <Text dimColor>… ({pendingYaml.yaml.split('\n').length - 24} more lines)</Text>
+            )}
+          </Box>
+          <Text bold color="white">
+            Save to {path.join(resolvedRoot, DEFAULT_RULE_FILE_NAME)}?   [y / Enter] Save   [n / Esc] Discard
+          </Text>
         </Box>
       )}
 
@@ -836,10 +991,12 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       <Box justifyContent="space-between" paddingX={1}>
         <Text dimColor>
           {uiMode === 'approve'
-            ? '↑↓ select · Enter confirm · Tab expand · Esc cancel'
+            ? '↑↓ select · Enter confirm · Tab expand · s distill · Esc cancel'
             : uiMode === 'review'
               ? '↑↓ navigate · Space toggle · Enter apply · Esc back'
-              : 'Type / for commands · Enter to submit · Ctrl+C to exit'}
+              : uiMode === 'approve-yaml'
+                ? 'Enter / y save tidyfs.yaml · Esc / n discard'
+                : 'Type / for commands · Enter to submit · Ctrl+C to exit'}
         </Text>
         <Text dimColor>zero hard-deletes</Text>
       </Box>
