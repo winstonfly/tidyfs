@@ -1,0 +1,16 @@
+# Binaries
+/tidyfs
+*.exe
+*.out
+*.test
+
+# Local state & DB
+.tidyfs/
+*.db
+*.db-shm
+*.db-wal
+
+# OS & IDE
+.DS_Store
+.vscode/
+.idea/
