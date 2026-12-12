@@ -50,6 +50,20 @@ export interface DuplicateGroup {
   size: number;
   files: SearchHit[];
 }
+
+export type SyncTaskStatus = 'pending' | 'hashing' | 'uploading' | 'instant' | 'done' | 'failed';
+
+export interface SyncTaskRecord {
+  taskId: string;
+  srcUri: string;
+  dstUri: string;
+  size: number;
+  sha1: string;
+  preSha1: string;
+  uploadedParts: string;
+  status: SyncTaskStatus;
+  updatedAt: string;
+}
 export function defaultDbPath(): string {
   return path.join(homedir(), '.tidyfs', 'tidyfs.db');
 }
@@ -422,5 +436,51 @@ CREATE TABLE IF NOT EXISTS sync_tasks (
       }
     }
     return groups;
+  }
+
+  upsertSyncTask(task: SyncTaskRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO sync_tasks (task_id, src_uri, dst_uri, size, sha1, pre_sha1, uploaded_parts, status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(task_id) DO UPDATE SET
+           sha1 = excluded.sha1,
+           pre_sha1 = excluded.pre_sha1,
+           uploaded_parts = excluded.uploaded_parts,
+           status = excluded.status,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        task.taskId,
+        task.srcUri,
+        task.dstUri,
+        task.size,
+        task.sha1,
+        task.preSha1,
+        task.uploadedParts,
+        task.status,
+        task.updatedAt,
+      );
+  }
+
+  getSyncTask(taskId: string): SyncTaskRecord | null {
+    const r = this.db
+      .prepare(
+        `SELECT task_id, src_uri, dst_uri, size, sha1, pre_sha1, uploaded_parts, status, updated_at
+         FROM sync_tasks WHERE task_id = ?`,
+      )
+      .get(taskId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      taskId: String(r.task_id),
+      srcUri: String(r.src_uri),
+      dstUri: String(r.dst_uri),
+      size: Number(r.size),
+      sha1: String(r.sha1 ?? ''),
+      preSha1: String(r.pre_sha1 ?? ''),
+      uploadedParts: String(r.uploaded_parts ?? ''),
+      status: String(r.status) as SyncTaskStatus,
+      updatedAt: String(r.updated_at),
+    };
   }
 }

@@ -7,6 +7,7 @@ import { applyLLMSuggestions, isLLMEnabled, type LLMConfig } from './llm.js';
 import { planGeneral } from './pack_general.js';
 import { planMedia } from './pack_media.js';
 import { applyRuleSet, type CompiledRuleSet } from './rules.js';
+import type { TMDBClient, TMDBConfig } from './tmdb.js';
 
 export interface PlanRequest {
   storeId: string;
@@ -16,6 +17,8 @@ export interface PlanRequest {
   generateNfo?: boolean;
   ruleSet?: CompiledRuleSet;
   llm?: LLMConfig;
+  tmdb?: TMDBConfig;
+  tmdbClient?: TMDBClient;
 }
 
 export interface PlanResult {

@@ -1,0 +1,191 @@
+import * as fs from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { TidyDB } from '../src/db/sqlite.js';
+import { Executor } from '../src/harness/executor.js';
+import { generatePlan } from '../src/planner/planner.js';
+import { parseRuleSet } from '../src/planner/rules.js';
+import { getRuleTemplate, listTemplateNames } from '../src/planner/templates.js';
+import type { TMDBClient } from '../src/planner/tmdb.js';
+import { hashFileFor115 } from '../src/store/cloud115.js';
+import { LocalStore } from '../src/store/local.js';
+import { SyncEngine } from '../src/sync/engine.js';
+import { runWatchCycle } from '../src/watch/watcher.js';
+
+async function mkTempDir(): Promise<string> {
+  return fs.mkdtemp(path.join(tmpdir(), 'tidyfs-p12-'));
+}
+
+async function writeFile(root: string, rel: string, content: string | Buffer): Promise<void> {
+  const full = path.join(root, rel);
+  await fs.mkdir(path.dirname(full), { recursive: true });
+  await fs.writeFile(full, content);
+}
+
+async function exists(root: string, rel: string): Promise<boolean> {
+  try {
+    await fs.stat(path.join(root, rel));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe('tidyfs P1 & P2 features', () => {
+  it('computes single-pass 115 SHA1 + 128KB pre_sha1 accurately', async () => {
+    const dir = await mkTempDir();
+    try {
+      const buf = Buffer.alloc(200 * 1024, 0x41); // 200KB (> 128KB)
+      buf.fill(0x42, 128 * 1024); // Distinct tail after 128KB
+      const file = path.join(dir, 'sample.bin');
+      await fs.writeFile(file, buf);
+
+      const res = await hashFileFor115(file);
+      expect(res.size).toBe(200 * 1024);
+      expect(res.sha1).toHaveLength(40);
+      expect(res.preSha1).toHaveLength(40);
+      expect(res.sha1).not.toBe(res.preSha1);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('syncs with --organize media on the fly, leaves source untouched, and resumes cleanly', async () => {
+    const srcDir = await mkTempDir();
+    const dstDir = await mkTempDir();
+    const dbDir = await mkTempDir();
+    const dbPath = path.join(dbDir, 'tidyfs.db');
+
+    await writeFile(srcDir, 'Inception.2010.2160p.mkv', '4k-inception');
+    await writeFile(srcDir, 'Inception.2010.1080p.mp4', '1080p-dup');
+
+    const src = await LocalStore.create(srcDir);
+    const dst = await LocalStore.create(dstDir);
+    const db = new TidyDB(dbPath);
+    try {
+      const engine = new SyncEngine(db, src, dst);
+      const s1 = await engine.sync({ organizePack: 'media', concurrency: 2 });
+
+      expect(s1.failed).toBe(0);
+      expect(s1.uploaded).toBe(2); // 4K movie + generated NFO (1080p dup skipped)
+      // Source remains completely untouched
+      expect(await exists(srcDir, 'Inception.2010.2160p.mkv')).toBe(true);
+      expect(await exists(srcDir, 'Inception.2010.1080p.mp4')).toBe(true);
+      // Destination has clean organized layout + NFO
+      expect(await exists(dstDir, 'Movies/Inception (2010)/Inception (2010) - 2160p.mkv')).toBe(true);
+      expect(await exists(dstDir, 'Movies/Inception (2010)/Inception (2010) - 2160p.nfo')).toBe(true);
+      expect(await exists(dstDir, 'Inception.2010.1080p.mp4')).toBe(false);
+
+      // Re-running sync skips already completed tasks via SQLite resume table
+      const s2 = await engine.sync({ organizePack: 'media', concurrency: 2 });
+      expect(s2.skipped).toBe(2);
+      expect(s2.uploaded).toBe(0);
+    } finally {
+      db.close();
+      await fs.rm(srcDir, { recursive: true, force: true });
+      await fs.rm(dstDir, { recursive: true, force: true });
+      await fs.rm(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enriches media plan and Emby/Jellyfin NFO via TMDB verification', async () => {
+    const dir = await mkTempDir();
+    const dbDir = await mkTempDir();
+    await writeFile(dir, 'Wandering.Earth.2023.2160p.mkv', 'video');
+    await writeFile(dir, 'Three.Body.S01E01.mkv', 'ep1');
+
+    const mockTmdb = {
+      searchMovie: async () => ({
+        id: 842675,
+        title: '流浪地球2',
+        originalTitle: '流浪地球2',
+        year: '2023',
+        overview: '太阳即将毁灭，人类在地球表面建造出巨大的推进器。',
+        releaseDate: '2023-01-22',
+        voteAverage: 7.9,
+      }),
+      lookupEpisode: async () => ({
+        showId: 215426,
+        showTitle: '三体',
+        season: 1,
+        episode: 1,
+        episodeName: '科学边界',
+        overview: '',
+        airDate: '2023-01-15',
+      }),
+    } as unknown as TMDBClient;
+
+    const st = await LocalStore.create(dir);
+    const db = new TidyDB(path.join(dbDir, 'tidyfs.db'));
+    try {
+      const nodes = await st.list({ ignoreTrash: true });
+      const { plan, ops, report } = await generatePlan(
+        {
+          storeId: st.id,
+          rootPath: st.root,
+          pack: 'media',
+          prompt: '',
+          generateNfo: true,
+          tmdbClient: mockTmdb,
+        },
+        nodes,
+      );
+      expect(report.ok).toBe(true);
+      db.savePlan(plan, ops);
+
+      const exec = new Executor(db, st);
+      await exec.apply(plan.txId);
+
+      const nfoPath = path.join(dir, 'Movies/流浪地球2 (2023)/流浪地球2 (2023) - 2160p.nfo');
+      const nfo = await fs.readFile(nfoPath, 'utf8');
+      expect(nfo).toContain('<tmdbid>842675</tmdbid>');
+      expect(nfo).toContain('<rating>7.9</rating>');
+      expect(await exists(dir, 'TV/三体/Season 01/三体 - S01E01 - 科学边界.mkv')).toBe(true);
+    } finally {
+      db.close();
+      await fs.rm(dir, { recursive: true, force: true });
+      await fs.rm(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-organizes via watch cycle and stays fully reversible', async () => {
+    const dir = await mkTempDir();
+    const dbDir = await mkTempDir();
+    const dbPath = path.join(dbDir, 'tidyfs.db');
+
+    await writeFile(dir, 'contract_2026.pdf', 'pdf');
+    await writeFile(dir, 'invoice_2026.xlsx', 'xlsx');
+
+    try {
+      const res = await runWatchCycle({ dir, dbPath, pack: 'general' });
+      expect(res.txId).toBeDefined();
+      expect(res.done).toBeGreaterThan(0);
+      expect(await exists(dir, 'Documents/Docs/contract_2026.pdf')).toBe(true);
+      expect(await exists(dir, 'Documents/Spreadsheets/invoice_2026.xlsx')).toBe(true);
+
+      // Revert watch auto-organization cleanly
+      const st = await LocalStore.create(dir);
+      const db = new TidyDB(dbPath);
+      try {
+        await new Executor(db, st).undo(res.txId!);
+      } finally {
+        db.close();
+      }
+      expect(await exists(dir, 'contract_2026.pdf')).toBe(true);
+      expect(await exists(dir, 'invoice_2026.xlsx')).toBe(true);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+      await fs.rm(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  it('validates all built-in rule templates', () => {
+    const names = listTemplateNames();
+    expect(names).toEqual(expect.arrayContaining(['general', 'mac-downloads', 'photo', 'invoice', 'media']));
+    for (const name of names) {
+      const parsed = parseRuleSet(getRuleTemplate(name));
+      expect(parsed.rules.length).toBeGreaterThan(0);
+    }
+  });
+});

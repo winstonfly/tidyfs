@@ -4,6 +4,7 @@ import { normalizeNodeId } from '../store/local.js';
 import type { FileNode } from '../store/store.js';
 import { applyLLMSuggestions, isLLMEnabled } from './llm.js';
 import type { PlanRequest } from './planner.js';
+import { isTMDBEnabled, TMDBClient, type TMDBMovie } from './tmdb.js';
 
 const VIDEO_EXTS = new Set(['.mkv', '.mp4', '.avi', '.mov', '.ts', '.m2ts', '.wmv', '.flv', '.iso']);
 const SUB_EXTS = new Set(['.srt', '.ass', '.ssa', '.vtt', '.sup']);
@@ -34,8 +35,31 @@ function xmlEscape(s: string): string {
     .replaceAll("'", '&apos;');
 }
 
-function renderMovieNfo(title: string, year: string): string {
-  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<movie>\n  <title>${xmlEscape(title)}</title>\n  <year>${xmlEscape(year)}</year>\n</movie>\n`;
+function renderMovieNfo(title: string, year: string, tmdb?: TMDBMovie | null): string {
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<movie>',
+    `  <title>${xmlEscape(tmdb?.title || title)}</title>`,
+  ];
+  if (tmdb?.originalTitle && tmdb.originalTitle !== (tmdb.title || title)) {
+    lines.push(`  <originaltitle>${xmlEscape(tmdb.originalTitle)}</originaltitle>`);
+  }
+  lines.push(`  <year>${xmlEscape(tmdb?.year || year)}</year>`);
+  if (tmdb?.id) {
+    lines.push(`  <tmdbid>${tmdb.id}</tmdbid>`);
+    lines.push(`  <uniqueid type="tmdb" default="true">${tmdb.id}</uniqueid>`);
+  }
+  if (tmdb?.releaseDate) {
+    lines.push(`  <premiered>${xmlEscape(tmdb.releaseDate)}</premiered>`);
+  }
+  if (tmdb?.voteAverage) {
+    lines.push(`  <rating>${tmdb.voteAverage.toFixed(1)}</rating>`);
+  }
+  if (tmdb?.overview) {
+    lines.push(`  <plot>${xmlEscape(tmdb.overview)}</plot>`);
+  }
+  lines.push('</movie>', '');
+  return lines.join('\n');
 }
 
 function findPairedSubtitles(video: FileNode, subs: FileNode[]): FileNode[] {
@@ -76,6 +100,7 @@ export async function planMedia(req: PlanRequest, nodes: FileNode[], b: PlanBuil
 
   const movieGroups = new Map<string, MovieCandidate[]>();
   const unmatched: FileNode[] = [];
+  const tmdb = req.tmdbClient ?? (isTMDBEnabled(req.tmdb) ? new TMDBClient(req.tmdb) : undefined);
 
   for (const dirFiles of filesByDir.values()) {
     const videos = dirFiles.filter((f) => VIDEO_EXTS.has(path.posix.extname(f.name).toLowerCase()));
@@ -88,17 +113,31 @@ export async function planMedia(req: PlanRequest, nodes: FileNode[], b: PlanBuil
 
       const tvMatch = RE_TV.exec(stem);
       if (tvMatch) {
-        const title = cleanTitle(tvMatch[1]);
+        let title = cleanTitle(tvMatch[1]);
         const season = Number(tvMatch[2]);
         const ep = Number(tvMatch[3]);
-        const seasonDir = `/TV/${title}/Season ${String(season).padStart(2, '0')}`;
         const code = `S${String(season).padStart(2, '0')}E${String(ep).padStart(2, '0')}`;
-        const newName = `${title} - ${code}${ext}`;
-        b.move(v, seasonDir, newName, 0.96, 'Matched TV episode naming rule');
+
+        let epSuffix = '';
+        let reason = 'Matched TV episode naming rule';
+        if (tmdb) {
+          const verified = await tmdb.lookupEpisode(title, season, ep);
+          if (verified) {
+            title = verified.showTitle || title;
+            if (verified.episodeName) {
+              epSuffix = ` - ${verified.episodeName.replace(/[\\/:*?"<>|]/g, ' ').trim()}`;
+            }
+            reason = `TMDB verified TV #${verified.showId}`;
+          }
+        }
+
+        const seasonDir = `/TV/${title}/Season ${String(season).padStart(2, '0')}`;
+        const newName = `${title} - ${code}${epSuffix}${ext}`;
+        b.move(v, seasonDir, newName, 0.96, reason);
 
         for (const sub of pairedSubs) {
           const suffix = extractSubSuffix(v.name, sub.name);
-          b.move(sub, seasonDir, `${title} - ${code}${suffix}`, 0.95, 'Paired sidecar subtitle with episode');
+          b.move(sub, seasonDir, `${title} - ${code}${epSuffix}${suffix}`, 0.95, 'Paired sidecar subtitle with episode');
         }
         continue;
       }
@@ -138,11 +177,15 @@ export async function planMedia(req: PlanRequest, nodes: FileNode[], b: PlanBuil
     }
 
     const best = group[bestIdx];
-    const movieDir = `/Movies/${best.title} (${best.year})`;
+    const verifiedMovie = tmdb ? await tmdb.searchMovie(best.title, best.year) : null;
+    const finalTitle = (verifiedMovie?.title || best.title).replace(/[\\/:*?"<>|]/g, ' ').trim();
+    const finalYear = verifiedMovie?.year || best.year;
+    const movieDir = `/Movies/${finalTitle} (${finalYear})`;
     const ext = path.posix.extname(best.node.name);
-    const baseStem = best.resolution ? `${best.title} (${best.year}) - ${best.resolution}` : `${best.title} (${best.year})`;
+    const baseStem = best.resolution ? `${finalTitle} (${finalYear}) - ${best.resolution}` : `${finalTitle} (${finalYear})`;
 
-    b.move(best.node, movieDir, baseStem + ext, 0.97, 'Matched movie naming rule');
+    const mvReason = verifiedMovie ? `TMDB verified movie #${verifiedMovie.id}` : 'Matched movie naming rule';
+    b.move(best.node, movieDir, baseStem + ext, verifiedMovie ? 0.99 : 0.97, mvReason);
     for (const sub of best.subs) {
       const suffix = extractSubSuffix(best.node.name, sub.name);
       b.move(sub, movieDir, baseStem + suffix, 0.96, 'Paired sidecar subtitle with movie');
@@ -152,7 +195,13 @@ export async function planMedia(req: PlanRequest, nodes: FileNode[], b: PlanBuil
       const nfoName = `${baseStem}.nfo`;
       const nfoPath = normalizeNodeId(path.posix.join(movieDir, nfoName));
       if (!nodeByPath.has(nfoPath)) {
-        b.put(movieDir, nfoName, renderMovieNfo(best.title, best.year), 0.95, 'Generate Emby/Jellyfin movie NFO');
+        b.put(
+          movieDir,
+          nfoName,
+          renderMovieNfo(finalTitle, finalYear, verifiedMovie),
+          0.95,
+          verifiedMovie ? `Generate TMDB-verified Emby/Jellyfin NFO (#${verifiedMovie.id})` : 'Generate Emby/Jellyfin movie NFO',
+        );
       }
     }
 

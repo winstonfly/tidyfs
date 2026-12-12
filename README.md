@@ -24,11 +24,13 @@ pnpm build
 node dist/index.js ~/Downloads
 
 # Mode B: Scriptable CLI subcommands
-node dist/index.js init ~/Downloads
+node dist/index.js init ~/Downloads --template mac-downloads
 node dist/index.js scan ~/Downloads --sha1
 node dist/index.js plan ~/Downloads
 node dist/index.js find zinroa
 node dist/index.js distill ~/Downloads "Put planning docs in /Work" --write
+node dist/index.js sync /local/movies 115://0 --organize media
+node dist/index.js watch ~/Downloads
 node dist/index.js apply <tx_id>
 node dist/index.js log
 node dist/index.js undo <tx_id>
@@ -49,12 +51,24 @@ Expose `tidyfs_scan`, `tidyfs_find`, `tidyfs_plan`, `tidyfs_apply`, `tidyfs_undo
 }
 ```
 
-## Optional LLM Configuration
+## Optional LLM, TMDB & Cloud Storage Configuration
 
-`tidyfs` works **100% offline at 0 tokens** by default. To enable AI escalation for messy filenames and `/distill` from natural language, set any OpenAI-compatible endpoint:
+`tidyfs` works **100% offline at 0 tokens** by default. Set environment variables only for features you enable:
 
 ```bash
+# OpenAI-compatible LLM (optional, for AI escalation & /distill)
 export OPENAI_API_KEY="sk-..."
-export TIDYFS_LLM_BASE_URL="https://api.openai.com/v1" # or DeepSeek / Ollama / Gemini OpenAI endpoint
+export TIDYFS_LLM_BASE_URL="https://api.openai.com/v1"
 export TIDYFS_LLM_MODEL="gpt-4o-mini"
+
+# TMDB metadata verification for media pack (optional, supports v3 key or v4 Bearer token)
+export TMDB_API_KEY="..."
+
+# 115 Cloud OpenAPI (for 115://cid sync & rapid upload)
+export TIDYFS_115_TOKEN="..."
+
+# S3 / Cloudflare R2 / MinIO (for s3://bucket/prefix)
+export TIDYFS_S3_ENDPOINT="https://<account>.r2.cloudflarestorage.com"
+export TIDYFS_S3_ACCESS_KEY="..."
+export TIDYFS_S3_SECRET_KEY="..."
 ```

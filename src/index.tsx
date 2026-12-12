@@ -12,11 +12,31 @@ import { runMcpServer } from './mcp/server.js';
 import { distillFromPlan, distillFromPrompt } from './planner/distill.js';
 import { loadLLMConfigFromEnv } from './planner/llm.js';
 import { generatePlan } from './planner/planner.js';
-import { DEFAULT_RULE_FILE_NAME, defaultRuleSetTemplate, loadRuleSet } from './planner/rules.js';
+import { DEFAULT_RULE_FILE_NAME, loadRuleSet } from './planner/rules.js';
+import { getRuleTemplate, listTemplateNames } from './planner/templates.js';
+import { loadTMDBConfigFromEnv } from './planner/tmdb.js';
+import { openStore } from './store/factory.js';
 import { LocalStore, TRASH_DIR_NAME } from './store/local.js';
+import { SyncEngine } from './sync/engine.js';
 import { App } from './tui/App.js';
+import { startWatcher } from './watch/watcher.js';
 
-const SUBCOMMANDS = new Set(['init', 'scan', 'plan', 'diff', 'apply', 'log', 'undo', 'gc', 'distill', 'find', 'mcp', 'help']);
+const SUBCOMMANDS = new Set([
+  'init',
+  'scan',
+  'plan',
+  'diff',
+  'apply',
+  'log',
+  'undo',
+  'gc',
+  'distill',
+  'find',
+  'mcp',
+  'sync',
+  'watch',
+  'help',
+]);
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -58,9 +78,10 @@ async function main(): Promise<void> {
 
   program
     .command('init [dir]')
-    .description('Create a starter tidyfs.yaml declarative rule file (0 tokens)')
+    .description(`Create a starter tidyfs.yaml declarative rule file (templates: ${listTemplateNames().join(', ')})`)
+    .option('-t, --template <name>', 'Rule template name', 'general')
     .option('-f, --force', 'Overwrite existing tidyfs.yaml')
-    .action(async (dir = '.', opts: { force?: boolean }) => {
+    .action(async (dir = '.', opts: { template: string; force?: boolean }) => {
       const target = path.join(path.resolve(dir), DEFAULT_RULE_FILE_NAME);
       if (!opts.force) {
         const exists = await fs
@@ -69,8 +90,8 @@ async function main(): Promise<void> {
           .catch(() => false);
         if (exists) throw new Error(`${target} already exists (use --force to overwrite)`);
       }
-      await fs.writeFile(target, defaultRuleSetTemplate(), 'utf8');
-      console.log(`Created ${target}`);
+      await fs.writeFile(target, getRuleTemplate(opts.template), 'utf8');
+      console.log(`Created ${target} (template=${opts.template})`);
     });
 
   program
@@ -135,6 +156,7 @@ async function main(): Promise<void> {
               generateNfo: opts.nfo,
               ruleSet,
               llm: opts.llm ? loadLLMConfigFromEnv() : undefined,
+              tmdb: loadTMDBConfigFromEnv(),
             },
             nodes,
           );
@@ -351,6 +373,68 @@ async function main(): Promise<void> {
         process.stdout.write(result.yaml);
         console.log(`\n# Preview only (${result.ruleCount} rules, source=${result.source}). Add --write to save to ${yamlPath}`);
       }
+    });
+
+  program
+    .command('sync <src_dir> <dst_uri>')
+    .description('High-speed concurrent sync to local, 115://cid, webdav://, or s3://bucket (with optional --organize)')
+    .option('--organize <pack>', 'Organize on the fly during sync: media | general')
+    .option('-r, --rules <path>', 'Optional tidyfs.yaml rules to apply during sync')
+    .option('-c, --concurrency <n>', 'Concurrent hashing/upload workers', '4')
+    .option('--dry-run', 'Preview sync plan without uploading')
+    .action(
+      async (
+        srcDir: string,
+        dstUri: string,
+        opts: { organize?: string; rules?: string; concurrency: string; dryRun?: boolean },
+      ) => {
+        const src = await LocalStore.create(srcDir);
+        const dst = await openStore(dstUri);
+        const db = getDb();
+        try {
+          const ruleSet = opts.rules ? await loadRuleSet(opts.rules) : undefined;
+          const engine = new SyncEngine(db, src, dst);
+          const summary = await engine.sync({
+            concurrency: Number(opts.concurrency) || 4,
+            organizePack: opts.organize,
+            ruleSet,
+            tmdb: loadTMDBConfigFromEnv(),
+            dryRun: Boolean(opts.dryRun),
+            onProgress: (ev) => {
+              const tag = ev.status.toUpperCase().padEnd(8);
+              console.log(`[${ev.index}/${ev.total}] ${tag} ${ev.srcRel} -> ${ev.dstRel} (${formatBytes(ev.size)})`);
+            },
+          });
+          console.log(
+            `\nSync complete: total=${summary.total} instant=${summary.instant} (${formatBytes(summary.bytesInstantSaved)} saved) uploaded=${summary.uploaded} (${formatBytes(summary.bytesTransferred)}) skipped=${summary.skipped} failed=${summary.failed}`,
+          );
+        } finally {
+          db.close();
+        }
+      },
+    );
+
+  program
+    .command('watch <dir>')
+    .description('Background daemon mode (open-source Hazel): auto-organize new files at 0 tokens with full undo')
+    .option('--pack <name>', 'Domain pack: general | media', 'general')
+    .option('-r, --rules <path>', 'Path to tidyfs.yaml rules file')
+    .option('--debounce <ms>', 'Debounce delay in milliseconds', '2500')
+    .option('--sha1', 'Compute SHA1 for exact duplicate detection')
+    .action((dir: string, opts: { pack: string; rules?: string; debounce: string; sha1?: boolean }) => {
+      const dbPath = program.opts<{ db?: string }>().db;
+      const handle = startWatcher({
+        dir,
+        dbPath,
+        pack: opts.pack,
+        rulesPath: opts.rules,
+        debounceMs: Number(opts.debounce) || 2500,
+        computeSha1: Boolean(opts.sha1),
+      });
+      process.on('SIGINT', () => {
+        handle.stop();
+        process.exit(0);
+      });
     });
 
   program
