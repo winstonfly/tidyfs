@@ -17,9 +17,25 @@ import {
   type TrashPayload,
 } from './types.js';
 
+export interface OpProgressEvent {
+  phase: 'apply' | 'undo';
+  index: number; // 1-based
+  total: number;
+  op: OpRecord;
+  state: 'running' | 'done' | 'skipped' | 'failed' | 'reverted';
+  durationMs?: number;
+  error?: string;
+}
+
 export interface ApplyOptions {
   minConfidence?: number;
   resume?: boolean;
+  excludedOpIds?: Set<string>;
+  onProgress?: (event: OpProgressEvent) => void;
+}
+
+export interface UndoOptions {
+  onProgress?: (event: OpProgressEvent) => void;
 }
 
 export interface ApplySummary {
@@ -65,32 +81,52 @@ export class Executor {
     const refs = new Map<string, string>();
     const summary: ApplySummary = { txId, done: 0, skipped: 0, failed: 0 };
     const minConf = opts.minConfidence ?? 0;
+    const excluded = opts.excludedOpIds;
+    const total = ops.length;
 
-    for (const op of ops) {
+    for (let idx = 0; idx < ops.length; idx++) {
+      const op = ops[idx];
+      const seqNum = idx + 1;
+
       if (op.status === 'done') {
         if (op.kind === 'mkdir' && op.inverseJson) {
           const inv = JSON.parse(op.inverseJson) as MkdirInverse;
           if (inv.createdNodeId) refs.set(REF_PREFIX + op.opId, inv.createdNodeId);
         }
         summary.done++;
+        opts.onProgress?.({ phase: 'apply', index: seqNum, total, op, state: 'done', durationMs: 0 });
+        continue;
+      }
+
+      if (excluded?.has(op.opId) && op.kind !== 'mkdir') {
+        this.db.updateOpResult(op.opId, 'skipped', '', 'deselected by user');
+        summary.skipped++;
+        opts.onProgress?.({ phase: 'apply', index: seqNum, total, op, state: 'skipped' });
         continue;
       }
 
       if (minConf > 0 && op.confidence < minConf && op.kind !== 'mkdir') {
         this.db.updateOpResult(op.opId, 'skipped', '', `below min confidence ${minConf}`);
         summary.skipped++;
+        opts.onProgress?.({ phase: 'apply', index: seqNum, total, op, state: 'skipped' });
         continue;
       }
 
+      opts.onProgress?.({ phase: 'apply', index: seqNum, total, op, state: 'running' });
+      const t0 = Date.now();
       try {
         const invJson = await this.execOne(txId, op, refs);
+        const durationMs = Date.now() - t0;
         this.db.updateOpResult(op.opId, 'done', invJson, '');
         summary.done++;
+        opts.onProgress?.({ phase: 'apply', index: seqNum, total, op, state: 'done', durationMs });
       } catch (err) {
+        const durationMs = Date.now() - t0;
         const msg = err instanceof Error ? err.message : String(err);
         this.db.updateOpResult(op.opId, 'failed', '', msg);
         this.db.updatePlanStatus(txId, 'failed');
         summary.failed++;
+        opts.onProgress?.({ phase: 'apply', index: seqNum, total, op, state: 'failed', durationMs, error: msg });
         throw new Error(`op ${op.opId} (${op.kind}) failed: ${msg}`);
       }
     }
@@ -161,21 +197,28 @@ export class Executor {
     }
   }
 
-  async undo(txId: string): Promise<UndoSummary> {
+  async undo(txId: string, opts: UndoOptions = {}): Promise<UndoSummary> {
     const plan = this.db.getPlan(txId);
     if (!plan) throw new Error(`Plan not found: ${txId}`);
     if (plan.status === 'reverted') throw new Error(`Plan ${txId} is already reverted`);
     if (plan.status === 'draft') throw new Error(`Plan ${txId} was never applied`);
 
     const ops = this.db.getOps(txId);
+    const doneOps = ops.filter((o) => o.status === 'done');
+    const total = doneOps.length;
     let reverted = 0;
 
     for (let i = ops.length - 1; i >= 0; i--) {
       const op = ops[i];
       if (op.status !== 'done') continue;
+      const stepIdx = reverted + 1;
+      opts.onProgress?.({ phase: 'undo', index: stepIdx, total, op, state: 'running' });
+      const t0 = Date.now();
       await this.undoOne(op);
+      const durationMs = Date.now() - t0;
       this.db.updateOpResult(op.opId, 'reverted', '', '');
       reverted++;
+      opts.onProgress?.({ phase: 'undo', index: stepIdx, total, op, state: 'reverted', durationMs });
     }
 
     this.db.updatePlanStatus(txId, 'reverted');

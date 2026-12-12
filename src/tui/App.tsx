@@ -1,26 +1,60 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Box, Text, useApp, useInput } from 'ink';
 import TextInput from 'ink-text-input';
 import type { OpRecord, PlanRecord } from '../db/sqlite.js';
 import { TidyDB } from '../db/sqlite.js';
-import { buildDiffLines } from '../harness/diff.js';
-import { Executor } from '../harness/executor.js';
+import { buildDiffLines, type DiffLine } from '../harness/diff.js';
+import { Executor, type OpProgressEvent } from '../harness/executor.js';
 import { isLLMEnabled, loadLLMConfigFromEnv } from '../planner/llm.js';
 import { generatePlan } from '../planner/planner.js';
 import { DEFAULT_RULE_FILE_NAME, defaultRuleSetTemplate, loadRuleSet } from '../planner/rules.js';
 import { LocalStore } from '../store/local.js';
 
-interface Message {
-  id: number;
-  role: 'user' | 'assistant' | 'error' | 'system';
-  text: string;
+const BRAND = '#D97757'; // Claude Code signature warm terracotta accent
+const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+const SLASH_COMMANDS = [
+  { cmd: '/plan', desc: 'Generate a reversible change plan (0-token rules + optional AI)' },
+  { cmd: '/scan', desc: 'Rescan target directory into Shadow FS (add --sha1 for dedup)' },
+  { cmd: '/pack', desc: 'Switch domain pack: /pack general | /pack media' },
+  { cmd: '/init', desc: 'Create starter tidyfs.yaml rules in target directory' },
+  { cmd: '/log', desc: 'Show recent transaction history' },
+  { cmd: '/undo', desc: 'Roll back latest (or specified) applied transaction' },
+  { cmd: '/help', desc: 'Show keyboard shortcuts & slash commands' },
+  { cmd: '/exit', desc: 'Quit tidyfs' },
+];
+
+type TimelineItemInput =
+  | { kind: 'user'; text: string }
+  | { kind: 'tool'; tool: string; args: string; lines: string[]; status: 'ok' | 'err' }
+  | { kind: 'assistant'; text: string }
+  | { kind: 'hint'; text: string };
+
+type TimelineItem = TimelineItemInput & { id: number };
+
+interface LiveStep {
+  opId: string;
+  tag: string;
+  summary: string;
+  state: OpProgressEvent['state'];
+  durationMs?: number;
+  error?: string;
+}
+
+interface LiveExecution {
+  phase: 'apply' | 'undo';
+  txId: string;
+  current: number;
+  total: number;
+  steps: LiveStep[];
 }
 
 interface PendingPlan {
   plan: PlanRecord;
   ops: OpRecord[];
+  diffLines: DiffLine[];
 }
 
 export interface AppProps {
@@ -29,46 +63,71 @@ export interface AppProps {
   initialPack?: string;
 }
 
+function renderProgressBar(current: number, total: number, width = 22): string {
+  if (total <= 0) return '░'.repeat(width);
+  const ratio = Math.min(1, Math.max(0, current / total));
+  const filled = Math.round(ratio * width);
+  return '█'.repeat(filled) + '░'.repeat(width - filled);
+}
+
+function describeOpShort(op: OpRecord): { tag: string; summary: string } {
+  const line = buildDiffLines([op])[0];
+  return { tag: line.tag, summary: line.summary };
+}
+
 export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): React.ReactElement {
   const { exit } = useApp();
+  const resolvedRoot = useMemo(() => path.resolve(targetDir), [targetDir]);
   const [pack, setPack] = useState(initialPack);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
-  const [statusLine, setStatusLine] = useState('Initializing...');
+  const [busyLabel, setBusyLabel] = useState('Scanning target...');
+  const [spinnerIdx, setSpinnerIdx] = useState(0);
   const [fileStats, setFileStats] = useState({ files: 0, dirs: 0, hasYaml: false });
-  const [pending, setPending] = useState<PendingPlan | null>(null);
-  const [showAllDiff, setShowAllDiff] = useState(false);
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      id: 1,
-      role: 'system',
-      text: 'Welcome to tidyfs! Type a natural-language instruction, or use /plan, /scan, /pack media, /init, /log, /undo, /help.',
-    },
-  ]);
 
-  const llmCfg = loadLLMConfigFromEnv();
+  const [timeline, setTimeline] = useState<TimelineItem[]>([]);
+  const [liveExec, setLiveExec] = useState<LiveExecution | null>(null);
+
+  // Interactive approval / op-toggle state
+  const [pending, setPending] = useState<PendingPlan | null>(null);
+  const [uiMode, setUiMode] = useState<'input' | 'approve' | 'review'>('input');
+  const [menuIdx, setMenuIdx] = useState(0); // 0=Apply, 1=Review & toggle, 2=Cancel
+  const [reviewCursor, setReviewCursor] = useState(0);
+  const [excludedIds, setExcludedIds] = useState<Set<string>>(new Set());
+  const [expandDiff, setExpandDiff] = useState(false);
+
+  const llmCfg = useMemo(() => loadLLMConfigFromEnv(), []);
   const llmLabel = isLLMEnabled(llmCfg) ? `AI: ${llmCfg.model}` : '0-token rules';
 
-  const appendMsg = (role: Message['role'], text: string): void => {
-    setMessages((prev) => [...prev.slice(-14), { id: Date.now() + Math.random(), role, text }]);
+  const pushItem = (item: TimelineItemInput): void => {
+    setTimeline((prev) => [...prev.slice(-12), { ...item, id: Date.now() + Math.random() }]);
   };
 
-  const refreshScan = async (computeSha1 = false): Promise<{ files: number; dirs: number; hasYaml: boolean }> => {
-    const st = await LocalStore.create(targetDir);
+  // Smooth spinner animation while busy
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setInterval(() => {
+      setSpinnerIdx((i) => (i + 1) % SPINNER_FRAMES.length);
+    }, 80);
+    return () => clearInterval(timer);
+  }, [busy]);
+
+  const refreshScan = async (computeSha1 = false): Promise<{ files: number; dirs: number; hasYaml: boolean; ms: number }> => {
+    const t0 = Date.now();
+    const st = await LocalStore.create(resolvedRoot);
     const db = new TidyDB(dbPath);
     try {
       const nodes = await st.list({ computeSha1, ignoreTrash: true });
       db.replaceStoreNodes(st.id, nodes);
       const files = nodes.filter((n) => !n.isDir).length;
       const dirs = nodes.filter((n) => n.isDir).length;
-      const yamlPath = path.join(st.root, DEFAULT_RULE_FILE_NAME);
       const hasYaml = await fs
-        .stat(yamlPath)
+        .stat(path.join(st.root, DEFAULT_RULE_FILE_NAME))
         .then(() => true)
         .catch(() => false);
       const stats = { files, dirs, hasYaml };
       setFileStats(stats);
-      return stats;
+      return { ...stats, ms: Date.now() - t0 };
     } finally {
       db.close();
     }
@@ -76,44 +135,81 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
 
   useEffect(() => {
     setBusy(true);
-    setStatusLine('Scanning target into Shadow FS...');
+    setBusyLabel('Indexing directory into Shadow FS...');
     refreshScan(false)
       .then((s) => {
-        setStatusLine(`Ready (${s.files} files, ${s.dirs} dirs)`);
+        pushItem({
+          kind: 'tool',
+          tool: 'Scan',
+          args: resolvedRoot,
+          lines: [
+            `${s.files} files, ${s.dirs} dirs indexed into Shadow FS (${s.ms}ms)`,
+            s.hasYaml ? `Detected ${DEFAULT_RULE_FILE_NAME} (0-token declarative rules active)` : 'Using built-in rules (run /init to customize tidyfs.yaml)',
+          ],
+          status: 'ok',
+        });
       })
       .catch((err: unknown) => {
-        appendMsg('error', err instanceof Error ? err.message : String(err));
-        setStatusLine('Error');
+        pushItem({
+          kind: 'tool',
+          tool: 'Scan',
+          args: resolvedRoot,
+          lines: [err instanceof Error ? err.message : String(err)],
+          status: 'err',
+        });
       })
       .finally(() => setBusy(false));
-  }, [targetDir]);
+  }, [resolvedRoot]);
 
-  // Keyboard shortcuts when a Plan Diff approval card is active
-  useInput(
-    (ch, key) => {
-      if (!pending || busy) return;
-      if (ch === 'y' || ch === 'Y' || key.return) {
-        void handleApply(pending);
-      } else if (ch === 'n' || ch === 'N' || key.escape) {
-        appendMsg('system', `Cancelled draft ${pending.plan.txId}. You can refine your instruction or edit tidyfs.yaml.`);
-        setPending(null);
-        setShowAllDiff(false);
-      } else if (ch === 'e' || ch === 'E' || key.tab) {
-        setShowAllDiff((v) => !v);
-      }
-    },
-    { isActive: Boolean(pending && !busy) },
-  );
-
-  const handleApply = async (target: PendingPlan): Promise<void> => {
+  const executePending = async (target: PendingPlan, excluded: Set<string>): Promise<void> => {
+    setUiMode('input');
+    setPending(null);
     setBusy(true);
-    setStatusLine(`Applying ${target.plan.txId}...`);
+    setBusyLabel(`Applying ${target.plan.txId}...`);
+    const t0 = Date.now();
+    const recordedSteps: LiveStep[] = [];
+
+    setLiveExec({
+      phase: 'apply',
+      txId: target.plan.txId,
+      current: 0,
+      total: target.ops.length,
+      steps: [],
+    });
+
     try {
-      const st = await LocalStore.create(targetDir);
+      const st = await LocalStore.create(resolvedRoot);
       const db = new TidyDB(dbPath);
       try {
         const exec = new Executor(db, st);
-        const summary = await exec.apply(target.plan.txId);
+        const summary = await exec.apply(target.plan.txId, {
+          excludedOpIds: excluded,
+          onProgress: (ev) => {
+            const { tag, summary: desc } = describeOpShort(ev.op);
+            const entry: LiveStep = {
+              opId: ev.op.opId,
+              tag,
+              summary: desc,
+              state: ev.state,
+              durationMs: ev.durationMs,
+              error: ev.error,
+            };
+            const existingIdx = recordedSteps.findIndex((s) => s.opId === ev.op.opId);
+            if (existingIdx >= 0) {
+              recordedSteps[existingIdx] = entry;
+            } else {
+              recordedSteps.push(entry);
+            }
+            setLiveExec({
+              phase: 'apply',
+              txId: target.plan.txId,
+              current: ev.state === 'running' ? ev.index - 1 : ev.index,
+              total: ev.total,
+              steps: [...recordedSteps],
+            });
+          },
+        });
+
         const nodes = await st.list({ ignoreTrash: true });
         db.replaceStoreNodes(st.id, nodes);
         setFileStats((prev) => ({
@@ -121,29 +217,116 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
           files: nodes.filter((n) => !n.isDir).length,
           dirs: nodes.filter((n) => n.isDir).length,
         }));
-        appendMsg(
-          'assistant',
-          `Applied ${summary.txId}: done=${summary.done}, skipped=${summary.skipped}. Run /undo to revert completely.`,
-        );
+
+        const elapsed = Date.now() - t0;
+        const previewLines = recordedSteps
+          .filter((s) => s.tag !== 'MKDIR')
+          .slice(0, 6)
+          .map((s) => `${s.state === 'skipped' ? '⊘' : '✓'} ${s.tag.padEnd(6)} ${s.summary}${s.durationMs !== undefined ? ` (${s.durationMs}ms)` : ''}`);
+        const nonMkdirCount = recordedSteps.filter((s) => s.tag !== 'MKDIR').length;
+        if (nonMkdirCount > 6) {
+          previewLines.push(`… +${nonMkdirCount - 6} more file ops completed`);
+        }
+        previewLines.push(`Summary: done=${summary.done}, skipped=${summary.skipped}, elapsed=${elapsed}ms · Run /undo to revert`);
+
+        pushItem({
+          kind: 'tool',
+          tool: 'Apply',
+          args: summary.txId,
+          lines: previewLines,
+          status: 'ok',
+        });
       } finally {
         db.close();
       }
-      setPending(null);
-      setShowAllDiff(false);
-      setStatusLine('Applied');
     } catch (err: unknown) {
-      appendMsg('error', err instanceof Error ? err.message : String(err));
-      setStatusLine('Apply failed');
+      pushItem({
+        kind: 'tool',
+        tool: 'Apply',
+        args: target.plan.txId,
+        lines: [err instanceof Error ? err.message : String(err)],
+        status: 'err',
+      });
     } finally {
+      setLiveExec(null);
+      setExcludedIds(new Set());
       setBusy(false);
     }
   };
 
+  // Keyboard handling for Claude-style Approval Menu & Op Toggle Review
+  useInput(
+    (ch, key) => {
+      if (!pending || busy) return;
+
+      if (uiMode === 'approve') {
+        if (key.upArrow) {
+          setMenuIdx((i) => (i + 2) % 3);
+        } else if (key.downArrow) {
+          setMenuIdx((i) => (i + 1) % 3);
+        } else if (key.tab) {
+          setExpandDiff((v) => !v);
+        } else if (ch === '1' || ch === 'y' || ch === 'Y') {
+          void executePending(pending, excludedIds);
+        } else if (ch === '2') {
+          setReviewCursor(0);
+          setUiMode('review');
+        } else if (ch === '3' || ch === 'n' || ch === 'N' || key.escape) {
+          pushItem({ kind: 'hint', text: `Cancelled draft ${pending.plan.txId}. Refine your prompt or edit tidyfs.yaml.` });
+          setPending(null);
+          setExcludedIds(new Set());
+          setUiMode('input');
+        } else if (key.return) {
+          if (menuIdx === 0) void executePending(pending, excludedIds);
+          else if (menuIdx === 1) {
+            setReviewCursor(0);
+            setUiMode('review');
+          } else {
+            pushItem({ kind: 'hint', text: `Cancelled draft ${pending.plan.txId}.` });
+            setPending(null);
+            setExcludedIds(new Set());
+            setUiMode('input');
+          }
+        }
+        return;
+      }
+
+      if (uiMode === 'review') {
+        const selectable = pending.diffLines.filter((d) => d.tag !== 'MKDIR');
+        if (selectable.length === 0) {
+          setUiMode('approve');
+          return;
+        }
+        if (key.upArrow) {
+          setReviewCursor((c) => Math.max(0, c - 1));
+        } else if (key.downArrow) {
+          setReviewCursor((c) => Math.min(selectable.length - 1, c + 1));
+        } else if (ch === ' ') {
+          const item = selectable[reviewCursor];
+          if (item) {
+            setExcludedIds((prev) => {
+              const next = new Set(prev);
+              if (next.has(item.opId)) next.delete(item.opId);
+              else next.add(item.opId);
+              return next;
+            });
+          }
+        } else if (key.return) {
+          void executePending(pending, excludedIds);
+        } else if (key.escape || ch === 'q') {
+          setUiMode('approve');
+        }
+      }
+    },
+    { isActive: uiMode !== 'input' && !busy },
+  );
+
   const runPlan = async (prompt: string, activePack: string): Promise<void> => {
     setBusy(true);
-    setStatusLine('Generating plan against Shadow FS...');
+    setBusyLabel(`Planning (${activePack}) against Shadow FS...`);
+    const t0 = Date.now();
     try {
-      const st = await LocalStore.create(targetDir);
+      const st = await LocalStore.create(resolvedRoot);
       const db = new TidyDB(dbPath);
       try {
         let nodes = db.listNodes(st.id);
@@ -171,29 +354,140 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
           nodes,
         );
 
+        const elapsed = Date.now() - t0;
         if (!result.report.ok) {
-          appendMsg('error', `Validation failed:\n${result.report.errors.join('\n')}`);
-          setStatusLine('Validation failed');
+          pushItem({
+            kind: 'tool',
+            tool: 'Plan',
+            args: `pack=${activePack}`,
+            lines: result.report.errors,
+            status: 'err',
+          });
           return;
         }
 
         db.savePlan(result.plan, result.ops);
+        pushItem({
+          kind: 'tool',
+          tool: 'Plan',
+          args: `${result.plan.txId} · pack=${activePack} · ${ruleSet ? 'tidyfs.yaml' : 'built-in'}`,
+          lines: [
+            `${result.ops.length} ops proposed · ${result.report.warnings.length} warnings · ${elapsed}ms · ${isLLMEnabled(llmCfg) ? llmLabel : '0 tokens'}`,
+          ],
+          status: 'ok',
+        });
+
         if (result.ops.length === 0) {
-          appendMsg('assistant', `Plan ${result.plan.txId}: no changes needed (folder is already clean).`);
-          setStatusLine('No changes');
+          pushItem({ kind: 'assistant', text: 'Directory is already organized — no changes proposed.' });
           return;
         }
 
-        setPending({ plan: result.plan, ops: result.ops });
-        setShowAllDiff(false);
-        setStatusLine(`Awaiting approval for ${result.plan.txId} (${result.ops.length} ops)`);
+        setPending({
+          plan: result.plan,
+          ops: result.ops,
+          diffLines: buildDiffLines(result.ops),
+        });
+        setExcludedIds(new Set());
+        setExpandDiff(false);
+        setMenuIdx(0);
+        setUiMode('approve');
       } finally {
         db.close();
       }
     } catch (err: unknown) {
-      appendMsg('error', err instanceof Error ? err.message : String(err));
-      setStatusLine('Plan failed');
+      pushItem({
+        kind: 'tool',
+        tool: 'Plan',
+        args: `pack=${activePack}`,
+        lines: [err instanceof Error ? err.message : String(err)],
+        status: 'err',
+      });
     } finally {
+      setBusy(false);
+    }
+  };
+
+  const runUndo = async (argTx?: string): Promise<void> => {
+    setBusy(true);
+    setBusyLabel('Reverting transaction...');
+    const t0 = Date.now();
+    const recordedSteps: LiveStep[] = [];
+    try {
+      const db = new TidyDB(dbPath);
+      try {
+        let txId = argTx;
+        if (!txId) {
+          const latest = db.listPlans(20).find((p) => p.status === 'applied');
+          if (!latest) {
+            pushItem({ kind: 'hint', text: 'No applied transaction found to undo.' });
+            return;
+          }
+          txId = latest.txId;
+        }
+        const plan = db.getPlan(txId);
+        if (!plan) throw new Error(`Transaction ${txId} not found`);
+
+        const st = await LocalStore.create(plan.rootPath);
+        const exec = new Executor(db, st);
+        const res = await exec.undo(txId, {
+          onProgress: (ev) => {
+            const { tag, summary: desc } = describeOpShort(ev.op);
+            const entry: LiveStep = {
+              opId: ev.op.opId,
+              tag,
+              summary: desc,
+              state: ev.state,
+              durationMs: ev.durationMs,
+            };
+            const idx = recordedSteps.findIndex((s) => s.opId === ev.op.opId);
+            if (idx >= 0) recordedSteps[idx] = entry;
+            else recordedSteps.push(entry);
+
+            setLiveExec({
+              phase: 'undo',
+              txId: txId!,
+              current: ev.state === 'running' ? ev.index - 1 : ev.index,
+              total: ev.total,
+              steps: [...recordedSteps],
+            });
+          },
+        });
+
+        const nodes = await st.list({ ignoreTrash: true });
+        db.replaceStoreNodes(st.id, nodes);
+        setFileStats((prev) => ({
+          ...prev,
+          files: nodes.filter((n) => !n.isDir).length,
+          dirs: nodes.filter((n) => n.isDir).length,
+        }));
+
+        const elapsed = Date.now() - t0;
+        const lines = recordedSteps
+          .filter((s) => s.tag !== 'MKDIR')
+          .slice(0, 5)
+          .map((s) => `↺ ${s.tag.padEnd(6)} ${s.summary} (${s.durationMs ?? 0}ms)`);
+        lines.push(`Reverted ${res.reverted} ops in ${elapsed}ms. Target fully restored.`);
+
+        pushItem({
+          kind: 'tool',
+          tool: 'Undo',
+          args: res.txId,
+          lines,
+          status: 'ok',
+        });
+      } finally {
+        db.close();
+      }
+    } catch (err: unknown) {
+      pushItem({
+        kind: 'tool',
+        tool: 'Undo',
+        args: argTx ?? 'latest',
+        lines: [err instanceof Error ? err.message : String(err)],
+        status: 'err',
+      });
+    } finally {
+      setLiveExec(null);
       setBusy(false);
     }
   };
@@ -203,7 +497,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     setInput('');
     if (!text || busy) return;
 
-    appendMsg('user', text);
+    pushItem({ kind: 'user', text });
 
     if (text === '/quit' || text === '/exit') {
       exit();
@@ -211,32 +505,37 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     }
 
     if (text === '/help') {
-      appendMsg(
-        'system',
-        [
-          'Slash commands:',
-          '  /scan [--sha1]     Rescan directory into Shadow FS (add --sha1 for exact dedup)',
-          '  /plan [prompt]     Generate a reversible change plan (0-token rules + optional AI)',
-          '  /pack <name>       Switch pack: general | media',
-          '  /init              Create starter tidyfs.yaml rules in target directory',
-          '  /log               Show recent transactions',
-          '  /undo [tx_id]      Roll back the latest (or specified) applied transaction',
-          '  /exit              Quit tidyfs',
-        ].join('\n'),
-      );
+      pushItem({
+        kind: 'tool',
+        tool: 'Help',
+        args: 'commands',
+        lines: SLASH_COMMANDS.map((c) => `${c.cmd.padEnd(8)} ${c.desc}`),
+        status: 'ok',
+      });
       return;
     }
 
     if (text.startsWith('/scan')) {
       const sha1 = text.includes('--sha1');
       setBusy(true);
-      setStatusLine(sha1 ? 'Scanning with SHA1 hashing...' : 'Scanning...');
+      setBusyLabel(sha1 ? 'Scanning + computing SHA1...' : 'Scanning directory...');
       try {
         const s = await refreshScan(sha1);
-        appendMsg('assistant', `Scanned ${targetDir}: ${s.files} files, ${s.dirs} dirs${sha1 ? ' (SHA1 computed)' : ''}.`);
-        setStatusLine('Ready');
+        pushItem({
+          kind: 'tool',
+          tool: 'Scan',
+          args: sha1 ? `${resolvedRoot} --sha1` : resolvedRoot,
+          lines: [`${s.files} files, ${s.dirs} dirs indexed (${s.ms}ms)${sha1 ? ' · SHA1 ready' : ''}`],
+          status: 'ok',
+        });
       } catch (err: unknown) {
-        appendMsg('error', err instanceof Error ? err.message : String(err));
+        pushItem({
+          kind: 'tool',
+          tool: 'Scan',
+          args: resolvedRoot,
+          lines: [err instanceof Error ? err.message : String(err)],
+          status: 'err',
+        });
       } finally {
         setBusy(false);
       }
@@ -246,24 +545,25 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     if (text.startsWith('/pack')) {
       const next = text.split(/\s+/)[1]?.toLowerCase();
       if (next !== 'general' && next !== 'media') {
-        appendMsg('error', 'Usage: /pack general | media');
+        pushItem({ kind: 'hint', text: 'Usage: /pack general | /pack media' });
         return;
       }
       setPack(next);
-      appendMsg('assistant', `Switched active pack to "${next}".`);
+      pushItem({ kind: 'assistant', text: `Switched active pack to "${next}".` });
       return;
     }
 
     if (text === '/init') {
-      try {
-        const st = await LocalStore.create(targetDir);
-        const yamlPath = path.join(st.root, DEFAULT_RULE_FILE_NAME);
-        await fs.writeFile(yamlPath, defaultRuleSetTemplate(), 'utf8');
-        setFileStats((prev) => ({ ...prev, hasYaml: true }));
-        appendMsg('assistant', `Created ${yamlPath}. Edit it anytime for custom 0-token rules.`);
-      } catch (err: unknown) {
-        appendMsg('error', err instanceof Error ? err.message : String(err));
-      }
+      const yamlPath = path.join(resolvedRoot, DEFAULT_RULE_FILE_NAME);
+      await fs.writeFile(yamlPath, defaultRuleSetTemplate(), 'utf8');
+      setFileStats((prev) => ({ ...prev, hasYaml: true }));
+      pushItem({
+        kind: 'tool',
+        tool: 'Init',
+        args: yamlPath,
+        lines: ['Created starter tidyfs.yaml (office docs, screenshots, media, archives, installers).'],
+        status: 'ok',
+      });
       return;
     }
 
@@ -271,14 +571,18 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       const db = new TidyDB(dbPath);
       try {
         const plans = db.listPlans(8);
-        if (plans.length === 0) {
-          appendMsg('assistant', 'No transactions recorded yet.');
-        } else {
-          const out = plans
-            .map((p) => `${p.txId}  [${p.status.padEnd(8)}]  pack=${p.pack}  ${p.createdAt.slice(0, 19).replace('T', ' ')}`)
-            .join('\n');
-          appendMsg('assistant', out);
-        }
+        pushItem({
+          kind: 'tool',
+          tool: 'Log',
+          args: 'recent transactions',
+          lines:
+            plans.length === 0
+              ? ['No transactions recorded yet.']
+              : plans.map(
+                  (p) => `${p.txId}  [${p.status.padEnd(8)}]  pack=${p.pack.padEnd(7)}  ${p.createdAt.slice(0, 19).replace('T', ' ')}`,
+                ),
+          status: 'ok',
+        });
       } finally {
         db.close();
       }
@@ -287,48 +591,16 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
 
     if (text.startsWith('/undo')) {
       const argTx = text.split(/\s+/)[1];
-      setBusy(true);
-      setStatusLine('Reverting transaction...');
-      try {
-        const db = new TidyDB(dbPath);
-        try {
-          let txId = argTx;
-          if (!txId) {
-            const latest = db.listPlans(20).find((p) => p.status === 'applied');
-            if (!latest) {
-              appendMsg('system', 'No applied transaction found to undo.');
-              return;
-            }
-            txId = latest.txId;
-          }
-          const plan = db.getPlan(txId);
-          if (!plan) throw new Error(`Transaction ${txId} not found`);
-          const st = await LocalStore.create(plan.rootPath);
-          const exec = new Executor(db, st);
-          const res = await exec.undo(txId);
-          const nodes = await st.list({ ignoreTrash: true });
-          db.replaceStoreNodes(st.id, nodes);
-          appendMsg('assistant', `Reverted ${res.txId} (${res.reverted} ops undone). Target restored.`);
-        } finally {
-          db.close();
-        }
-        setStatusLine('Reverted');
-      } catch (err: unknown) {
-        appendMsg('error', err instanceof Error ? err.message : String(err));
-        setStatusLine('Undo failed');
-      } finally {
-        setBusy(false);
-      }
+      await runUndo(argTx);
       return;
     }
 
     if (text.startsWith('/plan')) {
-      const prompt = text.slice('/plan'.length).trim();
-      await runPlan(prompt, pack);
+      await runPlan(text.slice('/plan'.length).trim(), pack);
       return;
     }
 
-    // Natural-language input: infer media pack if user mentions movie/TV/NFO, else use current pack
+    // Natural-language prompt
     let inferredPack = pack;
     if (/电影|剧集|影视|nfo|movie|tv/i.test(text)) {
       inferredPack = 'media';
@@ -337,112 +609,239 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     await runPlan(text, inferredPack);
   };
 
-  const diffLines = pending ? buildDiffLines(pending.ops) : [];
-  const visibleDiff = showAllDiff ? diffLines : diffLines.slice(0, 12);
+  // Filtered slash command autocomplete suggestions
+  const slashSuggestions = useMemo(() => {
+    if (!input.startsWith('/')) return [];
+    const q = input.toLowerCase();
+    return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
+  }, [input]);
+
+  const selectableDiff = pending ? pending.diffLines.filter((d) => d.tag !== 'MKDIR') : [];
+  const selectedCount = selectableDiff.length - excludedIds.size;
+  const visibleDiff = pending ? (expandDiff ? pending.diffLines : pending.diffLines.slice(0, 10)) : [];
 
   return (
     <Box flexDirection="column" paddingX={1}>
-      {/* Header Bar */}
-      <Box borderStyle="round" borderColor="cyan" paddingX={1} flexDirection="column">
+      {/* Claude Code-style Minimal Top Banner */}
+      <Box borderStyle="round" borderColor={BRAND} paddingX={1} flexDirection="column">
         <Box justifyContent="space-between">
-          <Text bold color="cyan">
-            tidyfs v0.1
+          <Text>
+            <Text bold color={BRAND}>
+              ✻ tidyfs
+            </Text>{' '}
+            <Text dimColor>v0.1.0</Text>
           </Text>
           <Text dimColor>
-            pack:{pack} · {fileStats.hasYaml ? 'tidyfs.yaml' : 'built-in rules'} · {llmLabel}
+            pack:{pack} · {fileStats.hasYaml ? 'tidyfs.yaml' : 'built-in'} · {llmLabel}
           </Text>
         </Box>
-        <Text>
-          Target: <Text color="green">{path.resolve(targetDir)}</Text> ({fileStats.files} files, {fileStats.dirs} dirs)
+        <Text dimColor>
+          cwd: <Text color="white">{resolvedRoot}</Text> ({fileStats.files} files, {fileStats.dirs} dirs)
         </Text>
       </Box>
 
-      {/* Conversation Stream */}
+      {/* Tool Call & Conversation Timeline */}
       <Box flexDirection="column" marginY={1}>
-        {messages.map((m) => (
-          <Box key={m.id} marginBottom={0}>
-            {m.role === 'user' && (
-              <Text>
-                <Text bold color="blue">
-                  &gt;{' '}
+        {timeline.map((item) => {
+          if (item.kind === 'user') {
+            return (
+              <Box key={item.id} marginTop={1}>
+                <Text>
+                  <Text bold color={BRAND}>
+                    ❯{' '}
+                  </Text>
+                  <Text bold>{item.text}</Text>
                 </Text>
-                {m.text}
-              </Text>
-            )}
-            {m.role === 'assistant' && (
-              <Text>
-                <Text bold color="green">
-                  ●{' '}
+              </Box>
+            );
+          }
+          if (item.kind === 'assistant') {
+            return (
+              <Box key={item.id} marginTop={0}>
+                <Text>
+                  <Text color="green">● </Text>
+                  {item.text}
                 </Text>
-                {m.text}
+              </Box>
+            );
+          }
+          if (item.kind === 'hint') {
+            return (
+              <Box key={item.id}>
+                <Text dimColor>  {item.text}</Text>
+              </Box>
+            );
+          }
+          return (
+            <Box key={item.id} flexDirection="column" marginTop={0}>
+              <Text>
+                <Text color={item.status === 'ok' ? 'green' : 'red'}>● </Text>
+                <Text bold>{item.tool}</Text>
+                <Text dimColor>({item.args})</Text>
               </Text>
-            )}
-            {m.role === 'system' && <Text dimColor>{m.text}</Text>}
-            {m.role === 'error' && <Text color="red">✖ {m.text}</Text>}
-          </Box>
-        ))}
+              {item.lines.map((line, idx) => (
+                <Text key={idx} color={item.status === 'err' ? 'red' : undefined} dimColor={item.status === 'ok'}>
+                  {'  '}
+                  {idx === 0 ? '⎿ ' : '  '}
+                  {line}
+                </Text>
+              ))}
+            </Box>
+          );
+        })}
       </Box>
 
-      {/* Inline Plan Diff Approval Card */}
-      {pending && (
-        <Box borderStyle="round" borderColor="yellow" paddingX={1} flexDirection="column" marginBottom={1}>
-          <Text bold color="yellow">
-            Plan {pending.plan.txId} ({pending.ops.length} ops · pack={pending.plan.pack})
+      {/* Live Execution Stream (Real-time per-op progress + spinner + bar) */}
+      {liveExec && (
+        <Box borderStyle="round" borderColor="cyan" paddingX={1} flexDirection="column" marginBottom={1}>
+          <Text>
+            <Text color="cyan">{SPINNER_FRAMES[spinnerIdx]} </Text>
+            <Text bold>{liveExec.phase === 'apply' ? 'Applying' : 'Undoing'} </Text>
+            <Text color="cyan">{liveExec.txId}</Text>
+            <Text dimColor>
+              {'  '}[{renderProgressBar(liveExec.current, liveExec.total)}] {liveExec.current}/{liveExec.total}
+            </Text>
           </Text>
-          {visibleDiff.map((line) => (
-            <Text key={line.opId}>
-              <Text
-                color={
-                  line.tag === 'TRASH'
-                    ? 'yellow'
-                    : line.tag === 'MKDIR'
-                      ? 'blue'
-                      : line.tag === 'CREATE'
-                        ? 'cyan'
-                        : 'green'
-                }
-              >
-                [{line.tag.padEnd(6)} {String(Math.round(line.confidence * 100)).padStart(3)}%]
-              </Text>{' '}
-              {line.summary}
+          {liveExec.steps.slice(-8).map((s) => (
+            <Text key={s.opId}>
+              {'  '}
+              {s.state === 'running' && <Text color="cyan">{SPINNER_FRAMES[spinnerIdx]} </Text>}
+              {s.state === 'done' && <Text color="green">✓ </Text>}
+              {s.state === 'reverted' && <Text color="magenta">↺ </Text>}
+              {s.state === 'skipped' && <Text dimColor>⊘ </Text>}
+              {s.state === 'failed' && <Text color="red">✖ </Text>}
+              <Text dimColor={s.state === 'skipped'}>
+                {s.tag.padEnd(6)} {s.summary}
+                {s.durationMs !== undefined ? ` (${s.durationMs}ms)` : ''}
+              </Text>
             </Text>
           ))}
-          {!showAllDiff && diffLines.length > visibleDiff.length && (
-            <Text dimColor>... and {diffLines.length - visibleDiff.length} more ops (press [Tab] to expand)</Text>
-          )}
-          <Box marginTop={1}>
-            <Text bold color="white">
-              [y / Enter] Apply   [Tab] {showAllDiff ? 'Collapse' : 'Expand all'}   [n / Esc] Cancel
+        </Box>
+      )}
+
+      {/* Claude-style Interactive Diff & Approval Menu */}
+      {pending && uiMode === 'approve' && (
+        <Box borderStyle="round" borderColor={BRAND} paddingX={1} flexDirection="column" marginBottom={1}>
+          <Box justifyContent="space-between">
+            <Text bold color={BRAND}>
+              Plan {pending.plan.txId} · {selectedCount}/{selectableDiff.length} file ops selected
             </Text>
+            <Text dimColor>Tab: {expandDiff ? 'collapse' : 'expand all'}</Text>
+          </Box>
+          <Box flexDirection="column" marginY={1}>
+            {visibleDiff.map((line) => {
+              const isExcluded = excludedIds.has(line.opId);
+              return (
+                <Text key={line.opId} dimColor={isExcluded} strikethrough={isExcluded}>
+                  <Text
+                    color={
+                      isExcluded
+                        ? 'gray'
+                        : line.tag === 'TRASH'
+                          ? 'yellow'
+                          : line.tag === 'MKDIR'
+                            ? 'blue'
+                            : line.tag === 'CREATE'
+                              ? 'cyan'
+                              : 'green'
+                    }
+                  >
+                    {line.tag === 'TRASH' ? '~' : line.tag === 'MKDIR' ? '+' : '→'} {line.tag.padEnd(6)}
+                  </Text>{' '}
+                  {line.summary}
+                </Text>
+              );
+            })}
+            {!expandDiff && pending.diffLines.length > visibleDiff.length && (
+              <Text dimColor>… +{pending.diffLines.length - visibleDiff.length} more ops (press Tab to expand)</Text>
+            )}
+          </Box>
+
+          <Text bold>Do you want to apply this plan?</Text>
+          {[
+            `1. Yes, apply ${selectedCount} file ops (reversible via /undo)`,
+            `2. Review & toggle individual ops (Space to include/exclude)`,
+            `3. No, cancel and refine`,
+          ].map((label, idx) => (
+            <Text key={idx} color={menuIdx === idx ? BRAND : undefined} bold={menuIdx === idx}>
+              {menuIdx === idx ? '❯ ' : '  '}
+              {label}
+            </Text>
+          ))}
+        </Box>
+      )}
+
+      {/* Interactive Per-Op Toggle Mode */}
+      {pending && uiMode === 'review' && (
+        <Box borderStyle="round" borderColor="yellow" paddingX={1} flexDirection="column" marginBottom={1}>
+          <Text bold color="yellow">
+            Toggle ops ({selectedCount}/{selectableDiff.length} selected) · ↑↓ Move · Space Toggle · Enter Apply · Esc Back
+          </Text>
+          <Box flexDirection="column" marginTop={1}>
+            {selectableDiff
+              .slice(Math.max(0, reviewCursor - 6), Math.max(0, reviewCursor - 6) + 12)
+              .map((line, i) => {
+                const actualIdx = Math.max(0, reviewCursor - 6) + i;
+                const focused = actualIdx === reviewCursor;
+                const checked = !excludedIds.has(line.opId);
+                return (
+                  <Text key={line.opId} color={focused ? BRAND : undefined} bold={focused} dimColor={!checked && !focused}>
+                    {focused ? '❯ ' : '  '}
+                    [{checked ? 'x' : ' '}] {line.tag.padEnd(6)} {line.summary}
+                  </Text>
+                );
+              })}
           </Box>
         </Box>
       )}
 
-      {/* Prompt Input */}
-      {!pending && (
-        <Box borderStyle="single" borderColor={busy ? 'gray' : 'cyan'} paddingX={1}>
-          <Text bold color="cyan">
-            {busy ? '⏳ ' : '> '}
-          </Text>
-          {busy ? (
-            <Text dimColor>{statusLine}</Text>
-          ) : (
-            <TextInput
-              value={input}
-              onChange={setInput}
-              onSubmit={(val) => {
-                void handleSubmit(val);
-              }}
-              placeholder="Ask tidyfs to organize files, or type /plan, /undo, /help..."
-            />
+      {/* Claude-style Prompt Input */}
+      {uiMode === 'input' && (
+        <Box flexDirection="column">
+          <Box borderStyle="round" borderColor={busy ? 'gray' : BRAND} paddingX={1}>
+            <Text bold color={busy ? 'gray' : BRAND}>
+              {busy ? `${SPINNER_FRAMES[spinnerIdx]} ` : '❯ '}
+            </Text>
+            {busy ? (
+              <Text dimColor>{busyLabel}</Text>
+            ) : (
+              <TextInput
+                value={input}
+                onChange={setInput}
+                onSubmit={(val) => {
+                  void handleSubmit(val);
+                }}
+                placeholder="Type an instruction or /plan, /scan --sha1, /undo, /help..."
+              />
+            )}
+          </Box>
+
+          {/* Slash Command Autocomplete Hint */}
+          {!busy && slashSuggestions.length > 0 && (
+            <Box flexDirection="column" paddingX={2} marginTop={0}>
+              {slashSuggestions.slice(0, 6).map((s) => (
+                <Text key={s.cmd}>
+                  <Text color={BRAND} bold>
+                    {s.cmd.padEnd(9)}
+                  </Text>
+                  <Text dimColor>{s.desc}</Text>
+                </Text>
+              ))}
+            </Box>
           )}
         </Box>
       )}
 
-      {/* Footer Status */}
-      <Box justifyContent="space-between" marginTop={0}>
-        <Text dimColor>{statusLine}</Text>
-        <Text dimColor>Ctrl+C or /exit to quit</Text>
+      {/* Subtle Bottom Keybind Footer */}
+      <Box justifyContent="space-between" paddingX={1}>
+        <Text dimColor>
+          {uiMode === 'approve'
+            ? '↑↓ select · Enter confirm · Tab expand · Esc cancel'
+            : uiMode === 'review'
+              ? '↑↓ navigate · Space toggle · Enter apply · Esc back'
+              : 'Type / for commands · Enter to submit · Ctrl+C to exit'}
+        </Text>
+        <Text dimColor>zero hard-deletes</Text>
       </Box>
     </Box>
   );

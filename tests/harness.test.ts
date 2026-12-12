@@ -144,4 +144,53 @@ describe('tidyfs Harness end-to-end', () => {
       await fs.rm(dbDir, { recursive: true, force: true });
     }
   });
+
+  it('supports live progress events and per-op exclusion (Space toggle)', async () => {
+    const workDir = await mkTempDir();
+    const dbDir = await mkTempDir();
+    const dbPath = path.join(dbDir, 'tidyfs.db');
+
+    await writeFile(workDir, 'keep_here.jpg', 'img-1');
+    await writeFile(workDir, 'move_me.pdf', 'pdf-1');
+
+    const st = await LocalStore.create(workDir);
+    const db = new TidyDB(dbPath);
+    try {
+      const nodes = await st.list({ ignoreTrash: true });
+      const { plan, ops, report } = await generatePlan(
+        { storeId: st.id, rootPath: st.root, pack: 'general', prompt: '' },
+        nodes,
+      );
+      expect(report.ok).toBe(true);
+      db.savePlan(plan, ops);
+
+      const keepOp = ops.find((o) => o.kind === 'move' && o.payloadJson.includes('keep_here.jpg'));
+      expect(keepOp).toBeDefined();
+
+      const applyEvents: string[] = [];
+      const exec = new Executor(db, st);
+      const summary = await exec.apply(plan.txId, {
+        excludedOpIds: new Set([keepOp!.opId]),
+        onProgress: (ev) => applyEvents.push(`${ev.phase}:${ev.state}:${ev.op.kind}`),
+      });
+
+      expect(summary.skipped).toBe(1);
+      expect(applyEvents.some((e) => e.includes('apply:skipped:move'))).toBe(true);
+      expect(applyEvents.some((e) => e.includes('apply:done:move'))).toBe(true);
+      expect(await exists(workDir, 'keep_here.jpg')).toBe(true);
+      expect(await exists(workDir, 'Documents/Docs/move_me.pdf')).toBe(true);
+
+      const undoEvents: string[] = [];
+      await exec.undo(plan.txId, {
+        onProgress: (ev) => undoEvents.push(`${ev.phase}:${ev.state}:${ev.op.kind}`),
+      });
+      expect(undoEvents.some((e) => e.includes('undo:reverted:move'))).toBe(true);
+      expect(await exists(workDir, 'move_me.pdf')).toBe(true);
+      expect(await exists(workDir, 'keep_here.jpg')).toBe(true);
+    } finally {
+      db.close();
+      await fs.rm(workDir, { recursive: true, force: true });
+      await fs.rm(dbDir, { recursive: true, force: true });
+    }
+  });
 });
