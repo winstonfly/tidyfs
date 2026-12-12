@@ -1,18 +1,43 @@
+import { loadGlobalConfig } from '../config/config.js';
 import { loadCloud115ConfigFromEnv, Store115 } from './cloud115.js';
+import { ExternalDriverStore } from './external_driver.js';
 import { LocalStore } from './local.js';
 import { S3Store } from './s3.js';
 import type { Store } from './store.js';
 import { WebDAVStore } from './webdav.js';
 
 /**
- * Opens any supported storage backend from a URI or local path:
+ * Opens any supported storage backend from a URI, named remote alias, or local path:
+ *  - Named remote alias:  my115:  (configured in ~/.tidyfs/config.yaml)
  *  - Local path:          /Users/me/Downloads
  *  - 115 Cloud:           115://0  or  115://<folder_cid>
  *  - WebDAV:              webdav://user:pass@nas.local:5006/dav/Movies  or  https://...
  *  - S3 / R2 / MinIO:     s3://<bucket>[/<prefix>]
  */
-export async function openStore(uri: string): Promise<Store> {
+export async function openStore(uri: string, configPath?: string): Promise<Store> {
   const trimmed = uri.trim();
+
+  // Check named remote alias (e.g. "my115:" defined in ~/.tidyfs/config.yaml)
+  const aliasMatch = /^([A-Za-z0-9_-]+):$/.exec(trimmed);
+  if (aliasMatch) {
+    const alias = aliasMatch[1];
+    const cfg = await loadGlobalConfig(configPath);
+    const remote = cfg.remotes?.[alias];
+    if (!remote) {
+      throw new Error(`Remote alias "${alias}:" not found in tidyfs config.yaml`);
+    }
+    if (remote.driver) {
+      return ExternalDriverStore.connect({
+        command: remote.driver,
+        args: remote.args,
+        config: remote.config,
+      });
+    }
+    if (remote.uri) {
+      return openStore(remote.uri, configPath);
+    }
+    throw new Error(`Remote "${alias}" must define either "driver" or "uri"`);
+  }
 
   if (trimmed.startsWith('115://') || trimmed.startsWith('115:')) {
     const cid = trimmed.replace(/^115:\/\/?/, '').replace(/^\/+/, '') || '0';

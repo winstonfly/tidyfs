@@ -15,6 +15,8 @@ import { generatePlan } from './planner/planner.js';
 import { DEFAULT_RULE_FILE_NAME, loadRuleSet } from './planner/rules.js';
 import { getRuleTemplate, listTemplateNames } from './planner/templates.js';
 import { loadTMDBConfigFromEnv } from './planner/tmdb.js';
+import { runDriverConformance } from './store/conformance.js';
+import { ExternalDriverStore } from './store/external_driver.js';
 import { openStore } from './store/factory.js';
 import { LocalStore, TRASH_DIR_NAME } from './store/local.js';
 import { SyncEngine } from './sync/engine.js';
@@ -35,6 +37,7 @@ const SUBCOMMANDS = new Set([
   'mcp',
   'sync',
   'watch',
+  'driver',
   'help',
 ]);
 
@@ -409,6 +412,7 @@ async function main(): Promise<void> {
             `\nSync complete: total=${summary.total} instant=${summary.instant} (${formatBytes(summary.bytesInstantSaved)} saved) uploaded=${summary.uploaded} (${formatBytes(summary.bytesTransferred)}) skipped=${summary.skipped} failed=${summary.failed}`,
           );
         } finally {
+          await dst.close?.();
           db.close();
         }
       },
@@ -435,6 +439,31 @@ async function main(): Promise<void> {
         handle.stop();
         process.exit(0);
       });
+    });
+
+  const driverCmd = program.command('driver').description('Manage & verify TSP v1 external storage driver plugins');
+  driverCmd
+    .command('test <command>')
+    .description('Run the official TSP v1 black-box conformance test suite against a driver plugin')
+    .option('-c, --config <json>', 'JSON config passed to driver.handshake', '{}')
+    .action(async (command: string, opts: { config: string }) => {
+      const config = JSON.parse(opts.config) as Record<string, unknown>;
+      const driver = await ExternalDriverStore.connect({ command, config });
+      try {
+        console.log(
+          `Connected to ${driver.handshake.name} v${driver.handshake.version} (TSP ${driver.handshake.protocolVersion})\n`,
+        );
+        const report = await runDriverConformance(driver);
+        for (const c of report.checks) {
+          const icon = c.ok ? '✓' : '✖';
+          const extra = c.ok ? (c.detail ? ` — ${c.detail}` : '') : ` — ${c.error}`;
+          console.log(`  ${icon} ${c.name} (${c.ms}ms)${extra}`);
+        }
+        console.log(`\nConformance result: ${report.passed} passed, ${report.failed} failed`);
+        if (report.failed > 0) process.exitCode = 1;
+      } finally {
+        await driver.close();
+      }
     });
 
   program

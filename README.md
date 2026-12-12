@@ -12,7 +12,7 @@
 - **Instant Fuzzy `find` (<2ms)**: Subsequence abbreviations (`znc102` → `Zinora-Client-1.0.2`), typo tolerance (`zinroa` → `Zinora`), multi-word queries, and `--dups` SHA1 duplicate detection.
 - **Built-in MCP Server (`tidyfs mcp`)**: Let Claude Desktop, Cursor, or Claude Code safely search and organize your files through the reversible Harness.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and [docs/DRIVER_PROTOCOL.md](docs/DRIVER_PROTOCOL.md) to build third-party storage driver plugins in any language (Go, Rust, Python, Node).
 
 ## Quick Start
 

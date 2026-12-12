@@ -9,6 +9,9 @@ import { parseRuleSet } from '../src/planner/rules.js';
 import { getRuleTemplate, listTemplateNames } from '../src/planner/templates.js';
 import type { TMDBClient } from '../src/planner/tmdb.js';
 import { hashFileFor115 } from '../src/store/cloud115.js';
+import { runDriverConformance } from '../src/store/conformance.js';
+import { ExternalDriverStore } from '../src/store/external_driver.js';
+import { openStore } from '../src/store/factory.js';
 import { LocalStore } from '../src/store/local.js';
 import { SyncEngine } from '../src/sync/engine.js';
 import { runWatchCycle } from '../src/watch/watcher.js';
@@ -186,6 +189,64 @@ describe('tidyfs P1 & P2 features', () => {
     for (const name of names) {
       const parsed = parseRuleSet(getRuleTemplate(name));
       expect(parsed.rules.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('passes TSP v1 driver conformance and full Plan -> Apply -> Undo via remote alias plugin', async () => {
+    const pluginRoot = await mkTempDir();
+    const cfgDir = await mkTempDir();
+    const dbDir = await mkTempDir();
+    const refDriverPath = path.resolve('examples/driver-local-node/driver.mjs');
+
+    try {
+      // 1. Direct black-box conformance check against reference plugin subprocess
+      const direct = await ExternalDriverStore.connect({
+        command: `node ${refDriverPath}`,
+        config: { root: pluginRoot },
+      });
+      try {
+        const report = await runDriverConformance(direct);
+        expect(report.failed).toBe(0);
+        expect(report.passed).toBe(7);
+      } finally {
+        await direct.close();
+      }
+
+      // 2. Load via ~/.tidyfs/config.yaml named alias ("demo:") and run Plan -> Apply -> Undo
+      await writeFile(pluginRoot, 'proposal.docx', 'doc-bytes');
+      const cfgPath = path.join(cfgDir, 'config.yaml');
+      await fs.writeFile(
+        cfgPath,
+        `remotes:\n  demo:\n    driver: "node ${refDriverPath}"\n    config:\n      root: "${pluginRoot}"\n`,
+        'utf8',
+      );
+
+      const remoteStore = await openStore('demo:', cfgPath);
+      const db = new TidyDB(path.join(dbDir, 'tidyfs.db'));
+      try {
+        const nodes = await remoteStore.list({ ignoreTrash: true });
+        const { plan, ops, report } = await generatePlan(
+          { storeId: remoteStore.id, rootPath: remoteStore.root, pack: 'general', prompt: '' },
+          nodes,
+        );
+        expect(report.ok).toBe(true);
+        db.savePlan(plan, ops);
+
+        const exec = new Executor(db, remoteStore);
+        await exec.apply(plan.txId);
+        expect(await exists(pluginRoot, 'Documents/Docs/proposal.docx')).toBe(true);
+
+        await exec.undo(plan.txId);
+        expect(await exists(pluginRoot, 'proposal.docx')).toBe(true);
+        expect(await exists(pluginRoot, 'Documents')).toBe(false);
+      } finally {
+        await remoteStore.close?.();
+        db.close();
+      }
+    } finally {
+      await fs.rm(pluginRoot, { recursive: true, force: true });
+      await fs.rm(cfgDir, { recursive: true, force: true });
+      await fs.rm(dbDir, { recursive: true, force: true });
     }
   });
 });

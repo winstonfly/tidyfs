@@ -33,4 +33,5 @@ export interface Store {
   put(parentId: string, name: string, data: string | Buffer): Promise<string>;
   remove(nodeId: string): Promise<void>;
   exists(nodeId: string): Promise<boolean>;
+  close?(): Promise<void> | void;
 }
