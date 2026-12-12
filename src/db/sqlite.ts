@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { FileNode } from '../store/store.js';
+import { fuzzyScore } from './fuzzy.js';
 
 export type PlanStatus = 'draft' | 'applying' | 'applied' | 'reverted' | 'failed';
 export type OpKind = 'mkdir' | 'move' | 'rename' | 'put' | 'trash';
@@ -41,6 +42,7 @@ export interface SearchOptions {
 
 export interface SearchHit extends FileNode {
   rootPath: string; // Derived local/remote root for display
+  score?: number; // Fuzzy relevance score (0-100)
 }
 
 export interface DuplicateGroup {
@@ -307,8 +309,9 @@ CREATE TABLE IF NOT EXISTS sync_tasks (
   }
 
   /**
-   * Millisecond-level search against the local SQLite Shadow FS index.
-   * Supports multi-keyword AND matching, extension filtering, and cross-directory lookup.
+   * Millisecond-level fuzzy search against the local SQLite Shadow FS index.
+   * Supports multi-keyword AND matching, subsequence abbreviations, typo tolerance,
+   * extension filtering, and relevance ranking.
    */
   searchNodes(opts: SearchOptions = {}): SearchHit[] {
     const where: string[] = ['is_dir = 0'];
@@ -326,45 +329,46 @@ CREATE TABLE IF NOT EXISTS sync_tasks (
       params.push(`%${normExt}`);
     }
 
-    const tokens = (opts.query ?? '')
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
-    for (const tok of tokens) {
-      where.push('(LOWER(name) LIKE ? OR LOWER(rel_path) LIKE ?)');
-      const pat = `%${tok.toLowerCase()}%`;
-      params.push(pat, pat);
-    }
-
     const limit = opts.limit && opts.limit > 0 ? opts.limit : 50;
-    params.push(limit);
+    const query = (opts.query ?? '').trim();
 
     const rows = this.db
       .prepare(
         `SELECT store_id, node_id, parent_id, rel_path, name, size, sha1, is_dir, mod_time
          FROM nodes
          WHERE ${where.join(' AND ')}
-         ORDER BY rel_path ASC
-         LIMIT ?`,
+         ORDER BY rel_path ASC`,
       )
       .all(...params) as Record<string, unknown>[];
 
-    return rows.map((r) => {
+    const hits: SearchHit[] = [];
+    for (const r of rows) {
+      const name = String(r.name);
+      const relPath = String(r.rel_path);
+      const score = query ? fuzzyScore(query, name, relPath) : 100;
+      if (score <= 0) continue;
+
       const storeId = String(r.store_id);
       const rootPath = storeId.startsWith('local:') ? storeId.slice('local:'.length) : storeId;
-      return {
+      hits.push({
         storeId,
         rootPath,
         nodeId: String(r.node_id),
         parentId: String(r.parent_id),
-        relPath: String(r.rel_path),
-        name: String(r.name),
+        relPath,
+        name,
         size: Number(r.size),
         sha1: String(r.sha1 ?? ''),
         isDir: Number(r.is_dir) === 1,
         modTime: String(r.mod_time),
-      };
-    });
+        score,
+      });
+    }
+
+    if (query) {
+      hits.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || (a.relPath < b.relPath ? -1 : 1));
+    }
+    return hits.slice(0, limit);
   }
 
   /**

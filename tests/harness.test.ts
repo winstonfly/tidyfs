@@ -254,6 +254,13 @@ describe('tidyfs Harness end-to-end', () => {
       expect(hits).toHaveLength(1);
       expect(hits[0].name).toBe('Q1_planning_2026.docx');
 
+      // Fuzzy typo tolerance ("planing" -> "planning") & subsequence ("vctk" -> "Vacation_Tokyo")
+      const typoHits = db.searchNodes({ query: 'planing', storeId: st.id });
+      expect(typoHits.length).toBeGreaterThanOrEqual(2);
+      const subHits = db.searchNodes({ query: 'vctk', storeId: st.id });
+      expect(subHits).toHaveLength(1);
+      expect(subHits[0].name).toBe('Vacation_Tokyo.jpg');
+
       const extHits = db.searchNodes({ ext: 'jpg', storeId: st.id });
       expect(extHits).toHaveLength(1);
       expect(extHits[0].name).toBe('Vacation_Tokyo.jpg');
