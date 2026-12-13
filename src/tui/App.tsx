@@ -835,15 +835,25 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     }
 
     if (text.startsWith('/use') || text.startsWith('/cd')) {
-      const nextTarget = text.replace(/^\/(?:use|cd)\s*/i, '').trim();
+      let nextTarget = text.replace(/^\/(?:use|cd)\s*/i, '').trim();
+      const cfg = await loadGlobalConfig();
+      const remoteNames = Object.keys(cfg.remotes ?? {});
       if (!nextTarget) {
-        const cfg = await loadGlobalConfig();
-        const names = Object.keys(cfg.remotes ?? {}).map((k) => `${k}:`);
         pushItem({
           kind: 'hint',
-          text: `Usage: /use <path-or-alias>  (available remotes: ${names.length > 0 ? names.join(', ') : 'none'})`,
+          text: `Usage: /use <path-or-alias>  (available remotes: ${remoteNames.length > 0 ? remoteNames.join(', ') : 'none'})`,
         });
         return;
+      }
+      // Auto-resolve bare remote alias without trailing ":" (e.g. "/use my115_inbox" -> "my115_inbox:")
+      if (!nextTarget.includes('/') && !nextTarget.includes(':') && remoteNames.includes(nextTarget)) {
+        const localExists = await fs
+          .stat(path.resolve(nextTarget))
+          .then((s) => s.isDirectory())
+          .catch(() => false);
+        if (!localExists) {
+          nextTarget = `${nextTarget}:`;
+        }
       }
       setPending(null);
       setExcludedIds(new Set());

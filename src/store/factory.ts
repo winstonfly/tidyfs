@@ -17,26 +17,29 @@ import { WebDAVStore } from './webdav.js';
 export async function openStore(uri: string, configPath?: string): Promise<Store> {
   const trimmed = uri.trim();
 
-  // Check named remote alias (e.g. "my115:" defined in ~/.tidyfs/config.yaml)
-  const aliasMatch = /^([A-Za-z0-9_-]+):$/.exec(trimmed);
+  // Check named remote alias (e.g. "my115:" or bare "my115" when defined in config.yaml)
+  const aliasMatch = /^([A-Za-z0-9_-]+):?$/.exec(trimmed);
   if (aliasMatch) {
     const alias = aliasMatch[1];
+    const hasColon = trimmed.endsWith(':');
     const cfg = await loadGlobalConfig(configPath);
     const remote = cfg.remotes?.[alias];
-    if (!remote) {
+    if (remote) {
+      if (remote.driver) {
+        return ExternalDriverStore.connect({
+          command: remote.driver,
+          args: remote.args,
+          config: remote.config,
+        });
+      }
+      if (remote.uri) {
+        return openStore(remote.uri, configPath);
+      }
+      throw new Error(`Remote "${alias}" must define either "driver" or "uri"`);
+    }
+    if (hasColon) {
       throw new Error(`Remote alias "${alias}:" not found in tidyfs config.yaml`);
     }
-    if (remote.driver) {
-      return ExternalDriverStore.connect({
-        command: remote.driver,
-        args: remote.args,
-        config: remote.config,
-      });
-    }
-    if (remote.uri) {
-      return openStore(remote.uri, configPath);
-    }
-    throw new Error(`Remote "${alias}" must define either "driver" or "uri"`);
   }
 
   if (trimmed.startsWith('115://') || trimmed.startsWith('115:')) {
