@@ -328,7 +328,7 @@ CREATE TABLE IF NOT EXISTS sync_tasks (
    * extension filtering, and relevance ranking.
    */
   searchNodes(opts: SearchOptions = {}): SearchHit[] {
-    const where: string[] = ['is_dir = 0'];
+    const where: string[] = [];
     const params: (string | number)[] = [];
 
     if (opts.storeId) {
@@ -337,6 +337,7 @@ CREATE TABLE IF NOT EXISTS sync_tasks (
     }
 
     if (opts.ext) {
+      where.push('is_dir = 0');
       const cleanExt = opts.ext.trim().toLowerCase();
       const normExt = cleanExt.startsWith('.') ? cleanExt : `.${cleanExt}`;
       where.push('LOWER(name) LIKE ?');
@@ -345,13 +346,14 @@ CREATE TABLE IF NOT EXISTS sync_tasks (
 
     const limit = opts.limit && opts.limit > 0 ? opts.limit : 50;
     const query = (opts.query ?? '').trim();
+    const whereSQL = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
     const rows = this.db
       .prepare(
         `SELECT store_id, node_id, parent_id, rel_path, name, size, sha1, is_dir, mod_time
          FROM nodes
-         WHERE ${where.join(' AND ')}
-         ORDER BY rel_path ASC`,
+         ${whereSQL}
+         ORDER BY is_dir DESC, rel_path ASC`,
       )
       .all(...params) as Record<string, unknown>[];
 

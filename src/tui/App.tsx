@@ -27,9 +27,10 @@ const BRAND = '#D97757'; // Claude Code signature warm terracotta accent
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 const SLASH_COMMANDS = [
-  { cmd: '/use', desc: 'Switch target dir or remote alias (e.g. /use my115_inbox: or /use ~/Downloads)' },
+  { cmd: '/use', desc: 'Switch target dir or remote alias (e.g. /use my115_inbox or /use ~/Downloads)' },
+  { cmd: '/ls', desc: 'List files & folders in current target (/ls --all to show all)' },
   { cmd: '/remotes', desc: 'List all configured 115 / cloud remote aliases' },
-  { cmd: '/find', desc: 'Instantly locate files by keyword or --dups (e.g. /find 规划 docx)' },
+  { cmd: '/find', desc: 'Instantly locate files & folders by fuzzy keyword or --dups' },
   { cmd: '/plan', desc: 'Generate a reversible change plan (0-token rules + optional AI)' },
   { cmd: '/distill', desc: 'Distill natural language (or latest plan) into 0-token tidyfs.yaml' },
   { cmd: '/scan', desc: 'Rescan target directory into Shadow FS (add --sha1 for dedup)' },
@@ -143,7 +144,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
   const refreshScan = async (
     computeSha1 = false,
     preferCache = false,
-  ): Promise<{ files: number; dirs: number; hasYaml: boolean; ms: number; fromCache: boolean }> => {
+  ): Promise<{ files: number; dirs: number; hasYaml: boolean; ms: number; fromCache: boolean; preview: string[] }> => {
     const t0 = Date.now();
     const st = await openStore(resolvedRoot);
     const db = new TidyDB(dbPath);
@@ -157,13 +158,22 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
               .catch(() => false)
           : false;
 
+      const formatPreview = (nodes: Awaited<ReturnType<typeof st.list>>): string[] => {
+        const sorted = [...nodes].sort((a, b) => Number(b.isDir) - Number(a.isDir) || (a.relPath < b.relPath ? -1 : 1));
+        const lines = sorted.slice(0, 12).map((n) => (n.isDir ? `📁 ${n.name}/` : `📄 ${n.name}`));
+        if (sorted.length > 12) {
+          lines.push(`… +${sorted.length - 12} more items (type /ls --all or /find <keyword>)`);
+        }
+        return lines;
+      };
+
       if (preferCache && !computeSha1) {
         const cached = db.listNodes(st.id);
         if (cached.length > 0) {
           const files = cached.filter((n) => !n.isDir).length;
           const dirs = cached.filter((n) => n.isDir).length;
           setFileStats({ files, dirs, hasYaml });
-          return { files, dirs, hasYaml, ms: Date.now() - t0, fromCache: true };
+          return { files, dirs, hasYaml, ms: Date.now() - t0, fromCache: true, preview: formatPreview(cached) };
         }
       }
 
@@ -173,7 +183,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       const dirs = nodes.filter((n) => n.isDir).length;
       const stats = { files, dirs, hasYaml };
       setFileStats(stats);
-      return { ...stats, ms: Date.now() - t0, fromCache: false };
+      return { ...stats, ms: Date.now() - t0, fromCache: false, preview: formatPreview(nodes) };
     } finally {
       await st.close?.();
       db.close();
@@ -191,11 +201,9 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
           args: resolvedRoot,
           lines: [
             s.fromCache
-              ? `${s.files} files, ${s.dirs} dirs loaded from local Shadow FS cache (${s.ms}ms · run /scan to refresh)`
+              ? `${s.files} files, ${s.dirs} dirs loaded from local Shadow FS cache (${s.ms}ms · /scan to refresh)`
               : `${s.files} files, ${s.dirs} dirs indexed into Shadow FS (${s.ms}ms)`,
-            s.hasYaml
-              ? `Detected ${DEFAULT_RULE_FILE_NAME} (0-token declarative rules active)`
-              : 'Using built-in rules (run /init to customize tidyfs.yaml)',
+            ...s.preview,
           ],
           status: 'ok',
         });
@@ -837,6 +845,28 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       return;
     }
 
+    if (text.startsWith('/ls')) {
+      const showAll = text.includes('--all') || text.includes('-a');
+      const db = new TidyDB(dbPath);
+      try {
+        const storeId = activeStoreId || `local:${resolvedRoot}`;
+        const nodes = db.listNodes(storeId);
+        const sorted = [...nodes].sort((a, b) => Number(b.isDir) - Number(a.isDir) || (a.relPath < b.relPath ? -1 : 1));
+        const limit = showAll ? sorted.length : 30;
+        const lines =
+          sorted.length === 0
+            ? ['(empty — run /scan first)']
+            : sorted.slice(0, limit).map((n) => (n.isDir ? `📁 ${n.relPath}/` : `📄 ${n.relPath}`));
+        if (!showAll && sorted.length > limit) {
+          lines.push(`… +${sorted.length - limit} more items (run /ls --all to show all)`);
+        }
+        pushItem({ kind: 'tool', tool: 'List', args: `${resolvedRoot} (${sorted.length} items)`, lines, status: 'ok' });
+      } finally {
+        db.close();
+      }
+      return;
+    }
+
     if (text === '/remotes') {
       const cfg = await loadGlobalConfig();
       const entries = Object.entries(cfg.remotes ?? {});
@@ -960,14 +990,14 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
           return;
         }
 
-        const hits = db.searchNodes({ query: q, storeId, limit: 12 });
+        const hits = db.searchNodes({ query: q, storeId, limit: 15 });
         const ms = Date.now() - t0;
         const lines =
           hits.length === 0
-            ? [`No matching files for "${q}" (${ms}ms)`]
+            ? [`No matching items for "${q}" (${ms}ms)`]
             : [
                 `${hits.length} match(es) in ${ms}ms:`,
-                ...hits.map((h) => `  ${path.join(h.rootPath, h.relPath.replace(/^\/+/, ''))}`),
+                ...hits.map((h) => `${h.isDir ? '📁' : '📄'} ${h.relPath}${h.isDir ? '/' : ''}`),
               ];
         pushItem({ kind: 'tool', tool: 'Find', args: q || '*', lines, status: 'ok' });
       } finally {
