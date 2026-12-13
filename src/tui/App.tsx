@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import React, { useEffect, useMemo, useState } from 'react';
-import { Box, Text, useApp, useInput } from 'ink';
+import { Box, Static, Text, useApp, useInput } from 'ink';
 import TextInput from 'ink-text-input';
 import {
   formatSettingsYAML,
@@ -91,6 +91,15 @@ function describeOpShort(op: OpRecord): { tag: string; summary: string } {
   return { tag: line.tag, summary: line.summary };
 }
 
+function Spinner({ color = BRAND }: { color?: string }): React.ReactElement {
+  const [idx, setIdx] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setIdx((i) => (i + 1) % SPINNER_FRAMES.length), 200);
+    return () => clearInterval(t);
+  }, []);
+  return <Text color={color}>{SPINNER_FRAMES[idx]} </Text>;
+}
+
 export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): React.ReactElement {
   const { exit } = useApp();
   const [currentTarget, setCurrentTarget] = useState(targetDir);
@@ -109,7 +118,6 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState('Scanning target...');
-  const [spinnerIdx, setSpinnerIdx] = useState(0);
   const [fileStats, setFileStats] = useState({ files: 0, dirs: 0, hasYaml: false });
 
   const [timeline, setTimeline] = useState<TimelineItem[]>([]);
@@ -129,17 +137,8 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
   const llmLabel = isLLMEnabled(llmCfg) ? `AI: ${llmCfg.model}` : '0-token rules';
 
   const pushItem = (item: TimelineItemInput): void => {
-    setTimeline((prev) => [...prev.slice(-12), { ...item, id: Date.now() + Math.random() }]);
+    setTimeline((prev) => [...prev, { ...item, id: Date.now() + Math.random() }]);
   };
-
-  // Smooth spinner animation while busy
-  useEffect(() => {
-    if (!busy) return;
-    const timer = setInterval(() => {
-      setSpinnerIdx((i) => (i + 1) % SPINNER_FRAMES.length);
-    }, 80);
-    return () => clearInterval(timer);
-  }, [busy]);
 
   const refreshScan = async (computeSha1 = false): Promise<{ files: number; dirs: number; hasYaml: boolean; ms: number }> => {
     const t0 = Date.now();
@@ -1006,27 +1005,32 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
 
   return (
     <Box flexDirection="column" paddingX={1}>
-      {/* Claude Code-style Minimal Top Banner */}
-      <Box borderStyle="round" borderColor={BRAND} paddingX={1} flexDirection="column">
-        <Box justifyContent="space-between">
-          <Text>
-            <Text bold color={BRAND}>
-              ✻ tidyfs
-            </Text>{' '}
-            <Text dimColor>v0.1.0</Text>
-          </Text>
-          <Text dimColor>
-            pack:{pack} · {fileStats.hasYaml ? 'tidyfs.yaml' : 'built-in'} · {llmLabel}
-          </Text>
-        </Box>
-        <Text dimColor>
-          cwd: <Text color="white">{resolvedRoot}</Text> ({fileStats.files} files, {fileStats.dirs} dirs)
-        </Text>
-      </Box>
-
-      {/* Tool Call & Conversation Timeline */}
-      <Box flexDirection="column" marginY={1}>
-        {timeline.map((item) => {
+      {/* Static scrollback: rendered ONCE, never redrawn -> zero flicker (Claude Code pattern) */}
+      <Static
+        items={[
+          { id: 0, kind: 'banner' as const },
+          ...timeline,
+        ]}
+      >
+        {(item) => {
+          if (item.kind === 'banner') {
+            return (
+              <Box key={item.id} borderStyle="round" borderColor={BRAND} paddingX={1} flexDirection="column" marginBottom={1}>
+                <Box justifyContent="space-between">
+                  <Text>
+                    <Text bold color={BRAND}>
+                      ✻ tidyfs
+                    </Text>{' '}
+                    <Text dimColor>v0.1.0</Text>
+                  </Text>
+                  <Text dimColor>{llmLabel}</Text>
+                </Box>
+                <Text dimColor>
+                  Type / for commands (/use my115_inbox, /remotes, /plan, /find, /settings, /undo, exit)
+                </Text>
+              </Box>
+            );
+          }
           if (item.kind === 'user') {
             return (
               <Box key={item.id} marginTop={1}>
@@ -1041,7 +1045,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
           }
           if (item.kind === 'assistant') {
             return (
-              <Box key={item.id} marginTop={0}>
+              <Box key={item.id}>
                 <Text>
                   <Text color="green">● </Text>
                   {item.text}
@@ -1057,7 +1061,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
             );
           }
           return (
-            <Box key={item.id} flexDirection="column" marginTop={0}>
+            <Box key={item.id} flexDirection="column">
               <Text>
                 <Text color={item.status === 'ok' ? 'green' : 'red'}>● </Text>
                 <Text bold>{item.tool}</Text>
@@ -1072,14 +1076,14 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
               ))}
             </Box>
           );
-        })}
-      </Box>
+        }}
+      </Static>
 
-      {/* Live Execution Stream (Real-time per-op progress + spinner + bar) */}
+      {/* Live Execution Stream (Real-time per-op progress + isolated spinner + bar) */}
       {liveExec && (
         <Box borderStyle="round" borderColor="cyan" paddingX={1} flexDirection="column" marginBottom={1}>
           <Text>
-            <Text color="cyan">{SPINNER_FRAMES[spinnerIdx]} </Text>
+            <Spinner color="cyan" />
             <Text bold>{liveExec.phase === 'apply' ? 'Applying' : 'Undoing'} </Text>
             <Text color="cyan">{liveExec.txId}</Text>
             <Text dimColor>
@@ -1089,7 +1093,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
           {liveExec.steps.slice(-8).map((s) => (
             <Text key={s.opId}>
               {'  '}
-              {s.state === 'running' && <Text color="cyan">{SPINNER_FRAMES[spinnerIdx]} </Text>}
+              {s.state === 'running' && <Spinner color="cyan" />}
               {s.state === 'done' && <Text color="green">✓ </Text>}
               {s.state === 'reverted' && <Text color="magenta">↺ </Text>}
               {s.state === 'skipped' && <Text dimColor>⊘ </Text>}
@@ -1226,11 +1230,15 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
 
       {/* Claude-style Prompt Input */}
       {uiMode === 'input' && (
-        <Box flexDirection="column">
+        <Box flexDirection="column" marginTop={1}>
           <Box borderStyle="round" borderColor={busy ? 'gray' : BRAND} paddingX={1}>
-            <Text bold color={busy ? 'gray' : BRAND}>
-              {busy ? `${SPINNER_FRAMES[spinnerIdx]} ` : '❯ '}
-            </Text>
+            {busy ? (
+              <Spinner color="gray" />
+            ) : (
+              <Text bold color={BRAND}>
+                ❯{' '}
+              </Text>
+            )}
             {busy ? (
               <Text dimColor>{busyLabel}</Text>
             ) : (
@@ -1240,7 +1248,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
                 onSubmit={(val) => {
                   void handleSubmit(val);
                 }}
-                placeholder="Type an instruction or /plan, /scan --sha1, /undo, /help..."
+                placeholder="Type an instruction or /use my115_inbox, /plan, /find, /undo, exit..."
               />
             )}
           </Box>
@@ -1261,20 +1269,22 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
         </Box>
       )}
 
-      {/* Subtle Bottom Keybind Footer */}
+      {/* Compact Bottom Status & Target Bar */}
       <Box justifyContent="space-between" paddingX={1}>
         <Text dimColor>
-          {uiMode === 'approve'
-            ? '↑↓ select · Enter confirm · r refine · s distill · Tab expand · Esc cancel'
-            : uiMode === 'review'
-              ? '↑↓ navigate · Space toggle · Enter apply · Esc back'
-              : uiMode === 'refine'
-                ? 'Enter apply refinement · Esc back to menu'
-                : uiMode === 'approve-yaml'
-                  ? 'Enter / y save tidyfs.yaml · Esc / n discard'
-                  : 'Type / for commands · Enter to submit · Ctrl+C to exit'}
+          {resolvedRoot} ({fileStats.files} files) · pack:{pack} · {fileStats.hasYaml ? 'tidyfs.yaml' : 'built-in'}
         </Text>
-        <Text dimColor>zero hard-deletes</Text>
+        <Text dimColor>
+          {uiMode === 'approve'
+            ? '↑↓ · Enter · r refine · s distill · Esc'
+            : uiMode === 'review'
+              ? '↑↓ · Space toggle · Enter · Esc'
+              : uiMode === 'refine'
+                ? 'Enter apply · Esc back'
+                : uiMode === 'approve-yaml'
+                  ? 'y save · n discard'
+                  : 'zero hard-deletes · exit to quit'}
+        </Text>
       </Box>
     </Box>
   );
