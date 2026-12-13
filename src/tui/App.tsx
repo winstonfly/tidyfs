@@ -723,7 +723,8 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
 
     pushItem({ kind: 'user', text });
 
-    if (text === '/quit' || text === '/exit') {
+    const lower = text.toLowerCase();
+    if (lower === '/quit' || lower === '/exit' || lower === 'exit' || lower === 'quit') {
       exit();
       return;
     }
