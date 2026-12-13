@@ -159,10 +159,12 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
           : false;
 
       const formatPreview = (nodes: Awaited<ReturnType<typeof st.list>>): string[] => {
-        const sorted = [...nodes].sort((a, b) => Number(b.isDir) - Number(a.isDir) || (a.relPath < b.relPath ? -1 : 1));
+        const top = nodes.filter((n) => n.parentId === '/' || n.parentId === '');
+        const list = top.length > 0 ? top : nodes;
+        const sorted = [...list].sort((a, b) => Number(b.isDir) - Number(a.isDir) || (a.name < b.name ? -1 : 1));
         const lines = sorted.slice(0, 12).map((n) => (n.isDir ? `📁 ${n.name}/` : `📄 ${n.name}`));
         if (sorted.length > 12) {
-          lines.push(`… +${sorted.length - 12} more items (type /ls --all or /find <keyword>)`);
+          lines.push(`… +${sorted.length - 12} more items (type ls --all or /find <keyword>)`);
         }
         return lines;
       };
@@ -754,12 +756,23 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       return;
     }
 
-    if (text === '/help') {
+    if (lower === 'pwd' || lower === '/pwd') {
+      pushItem({
+        kind: 'tool',
+        tool: 'Pwd',
+        args: 'current target',
+        lines: [`${resolvedRoot} (${fileStats.files} files, ${fileStats.dirs} dirs · pack=${pack})`],
+        status: 'ok',
+      });
+      return;
+    }
+
+    if (lower === '/help' || lower === 'help') {
       pushItem({
         kind: 'tool',
         tool: 'Help',
         args: 'commands',
-        lines: SLASH_COMMANDS.map((c) => `${c.cmd.padEnd(8)} ${c.desc}`),
+        lines: SLASH_COMMANDS.map((c) => `${c.cmd.padEnd(10)} ${c.desc}`),
         status: 'ok',
       });
       return;
@@ -845,20 +858,22 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       return;
     }
 
-    if (text.startsWith('/ls')) {
+    if (lower === 'ls' || lower.startsWith('ls ') || lower === '/ls' || lower.startsWith('/ls ')) {
       const showAll = text.includes('--all') || text.includes('-a');
       const db = new TidyDB(dbPath);
       try {
         const storeId = activeStoreId || `local:${resolvedRoot}`;
         const nodes = db.listNodes(storeId);
-        const sorted = [...nodes].sort((a, b) => Number(b.isDir) - Number(a.isDir) || (a.relPath < b.relPath ? -1 : 1));
+        const top = nodes.filter((n) => n.parentId === '/' || n.parentId === '');
+        const list = showAll ? nodes : top.length > 0 ? top : nodes;
+        const sorted = [...list].sort((a, b) => Number(b.isDir) - Number(a.isDir) || (a.relPath < b.relPath ? -1 : 1));
         const limit = showAll ? sorted.length : 30;
         const lines =
           sorted.length === 0
             ? ['(empty — run /scan first)']
             : sorted.slice(0, limit).map((n) => (n.isDir ? `📁 ${n.relPath}/` : `📄 ${n.relPath}`));
         if (!showAll && sorted.length > limit) {
-          lines.push(`… +${sorted.length - limit} more items (run /ls --all to show all)`);
+          lines.push(`… +${sorted.length - limit} more items (run ls --all to show all)`);
         }
         pushItem({ kind: 'tool', tool: 'List', args: `${resolvedRoot} (${sorted.length} items)`, lines, status: 'ok' });
       } finally {
@@ -867,7 +882,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       return;
     }
 
-    if (text === '/remotes') {
+    if (lower === '/remotes' || lower === 'remotes') {
       const cfg = await loadGlobalConfig();
       const entries = Object.entries(cfg.remotes ?? {});
       const lines =
@@ -881,8 +896,8 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       return;
     }
 
-    if (text.startsWith('/use') || text.startsWith('/cd')) {
-      let nextTarget = text.replace(/^\/(?:use|cd)\s*/i, '').trim();
+    if (lower.startsWith('/use') || lower.startsWith('/cd') || lower === 'cd' || lower.startsWith('cd ')) {
+      let nextTarget = text.replace(/^\/?(?:use|cd)\s*/i, '').trim();
       const cfg = await loadGlobalConfig();
       const remoteNames = Object.keys(cfg.remotes ?? {});
       if (!nextTarget) {
