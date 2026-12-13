@@ -401,39 +401,68 @@ async function main(): Promise<void> {
     });
 
   program
-    .command('sync <src_dir> <dst_uri>')
-    .description('High-speed concurrent sync to local, 115://cid, webdav://, or s3://bucket (with optional --organize)')
-    .option('--organize <pack>', 'Organize on the fly during sync: media | general')
-    .option('-r, --rules <path>', 'Optional tidyfs.yaml rules to apply during sync')
-    .option('-c, --concurrency <n>', 'Concurrent hashing/upload workers', '4')
-    .option('--dry-run', 'Preview sync plan without uploading')
+    .command('sync <src_uri> <dst_uri>')
+    .description('Universal reversible sync: A -> B (copy/mirror) or A <-> B (bisync) across local, 115, WebDAV, and S3')
+    .option('-m, --mode <mode>', 'Sync mode: copy | mirror | bisync', 'copy')
+    .option('--organize <pack>', 'Organize on the fly during one-way sync: media | general')
+    .option('-r, --rules <path>', 'Optional tidyfs.yaml rules to apply during one-way sync')
+    .option('-c, --concurrency <n>', 'Concurrent transfer workers', '4')
+    .option('--dry-run', 'Preview sync plan without modifying either side')
+    .option('--force', 'Bypass >50% mass-deletion safety circuit breaker')
     .action(
       async (
-        srcDir: string,
+        srcUri: string,
         dstUri: string,
-        opts: { organize?: string; rules?: string; concurrency: string; dryRun?: boolean },
+        opts: { mode: string; organize?: string; rules?: string; concurrency: string; dryRun?: boolean; force?: boolean },
       ) => {
-        const src = await LocalStore.create(srcDir);
+        const mode = (opts.mode || 'copy').toLowerCase();
+        if (mode !== 'copy' && mode !== 'mirror' && mode !== 'bisync') {
+          console.error(`Invalid --mode "${opts.mode}". Expected: copy | mirror | bisync`);
+          process.exit(1);
+        }
+        const src = await openStore(srcUri);
         const dst = await openStore(dstUri);
         const db = getDb();
         try {
           const ruleSet = opts.rules ? await loadRuleSet(opts.rules) : undefined;
           const engine = new SyncEngine(db, src, dst);
-          const summary = await engine.sync({
+          const syncOpts = {
+            mode: mode as 'copy' | 'mirror' | 'bisync',
+            force: Boolean(opts.force),
             concurrency: Number(opts.concurrency) || 4,
             organizePack: opts.organize,
             ruleSet,
             tmdb: loadTMDBConfigFromEnv(),
             dryRun: Boolean(opts.dryRun),
+          };
+          const syncPlan = await engine.plan(syncOpts);
+          for (const w of syncPlan.warnings) {
+            console.warn(`⚠ ${w}`);
+          }
+          if (opts.dryRun) {
+            const active = syncPlan.actions.filter((a) => a.kind !== 'skip');
+            console.log(`\nDry-run (${syncPlan.mode}): ${active.length} planned changes (${syncPlan.actions.length - active.length} unchanged)`);
+            for (const a of active.slice(0, 50)) {
+              console.log(`  ${a.kind.toUpperCase().padEnd(14)} ${a.srcRel} -> ${a.dstRel} (${formatBytes(a.size)})  // ${a.reason}`);
+            }
+            if (active.length > 50) {
+              console.log(`  ... +${active.length - 50} more actions`);
+            }
+            return;
+          }
+          const summary = await engine.execute(syncPlan, {
+            ...syncOpts,
             onProgress: (ev) => {
+              if (ev.status === 'skipped') return;
               const tag = ev.status.toUpperCase().padEnd(8);
               console.log(`[${ev.index}/${ev.total}] ${tag} ${ev.srcRel} -> ${ev.dstRel} (${formatBytes(ev.size)})`);
             },
           });
           console.log(
-            `\nSync complete: total=${summary.total} instant=${summary.instant} (${formatBytes(summary.bytesInstantSaved)} saved) uploaded=${summary.uploaded} (${formatBytes(summary.bytesTransferred)}) skipped=${summary.skipped} failed=${summary.failed}`,
+            `\nSync (${summary.mode}) complete: transferred=${summary.uploaded} (${formatBytes(summary.bytesTransferred)}) instant=${summary.instant} (${formatBytes(summary.bytesInstantSaved)} saved) trashed=${summary.trashed} conflicts=${summary.conflicts} skipped=${summary.skipped} failed=${summary.failed}`,
           );
         } finally {
+          await src.close?.();
           await dst.close?.();
           db.close();
         }

@@ -22,6 +22,7 @@ import { DEFAULT_RULE_FILE_NAME, defaultRuleSetTemplate, loadRuleSet } from '../
 import { loadTMDBConfigFromEnv } from '../planner/tmdb.js';
 import { openStore } from '../store/factory.js';
 import { LocalStore } from '../store/local.js';
+import { SyncEngine, type SyncMode } from '../sync/engine.js';
 import { appendHistory, loadHistory, navigateHistory } from './history.js';
 
 const BRAND = '#D97757'; // Claude Code signature warm terracotta accent
@@ -33,6 +34,7 @@ const SLASH_COMMANDS = [
   { cmd: '/remotes', desc: 'List all configured 115 / cloud remote aliases' },
   { cmd: '/find', desc: 'Instantly locate files & folders by fuzzy keyword or --dups' },
   { cmd: '/plan', desc: 'Generate a reversible change plan (0-token rules + optional AI)' },
+  { cmd: '/sync', desc: 'Sync A -> B or A <-> B (/sync <src> <dst> [--mode copy|mirror|bisync] [--dry-run])' },
   { cmd: '/distill', desc: 'Distill natural language (or latest plan) into 0-token tidyfs.yaml' },
   { cmd: '/scan', desc: 'Rescan target directory into Shadow FS (add --sha1 for dedup)' },
   { cmd: '/pack', desc: 'Switch domain pack: /pack general | /pack media' },
@@ -954,6 +956,105 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
           db.close();
         } catch {}
       }
+    }
+
+    if (text.startsWith('/sync')) {
+      const tokens = text.split(/\s+/).slice(1);
+      let mode: SyncMode = 'copy';
+      let organizePack: string | undefined;
+      let dryRun = false;
+      let force = false;
+      const positional: string[] = [];
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (tok === '--mode' || tok === '-m') {
+          const val = (tokens[++i] || '').toLowerCase();
+          if (val === 'copy' || val === 'mirror' || val === 'bisync') mode = val;
+        } else if (tok === '--organize') {
+          organizePack = tokens[++i];
+        } else if (tok === '--dry-run') {
+          dryRun = true;
+        } else if (tok === '--force') {
+          force = true;
+        } else {
+          positional.push(tok);
+        }
+      }
+      if (positional.length < 2) {
+        pushItem({
+          kind: 'tool',
+          tool: 'Sync',
+          args: 'usage',
+          lines: [
+            'Usage: /sync <src> <dst> [--mode copy|mirror|bisync] [--organize media|general] [--dry-run] [--force]',
+            'Examples:',
+            '  /sync ~/Downloads ~/Backup --mode mirror --dry-run',
+            '  /sync ~/WorkA ~/WorkB --mode bisync',
+          ],
+          status: 'err',
+        });
+        return;
+      }
+      const expand = (t: string): string =>
+        t.startsWith('~/') ? path.join(process.env.HOME || '', t.slice(2)) : t;
+      const srcArg = expand(positional[0]);
+      const dstArg = expand(positional[1]);
+      setBusy(true);
+      setBusyLabel(`Syncing (${mode}) ${positional[0]} ↔ ${positional[1]}...`);
+      try {
+        const srcStore = await openStore(srcArg);
+        const dstStore = await openStore(dstArg);
+        const db = new TidyDB(dbPath);
+        try {
+          const engine = new SyncEngine(db, srcStore, dstStore);
+          const syncOpts = { mode, organizePack, dryRun, force, tmdb: loadTMDBConfigFromEnv() };
+          const syncPlan = await engine.plan(syncOpts);
+          const active = syncPlan.actions.filter((a) => a.kind !== 'skip');
+          if (dryRun || syncPlan.abortedByCircuitBreaker) {
+            const lines: string[] = [
+              ...syncPlan.warnings.map((w) => `⚠ ${w}`),
+              `Planned (${mode}): ${active.length} changes, ${syncPlan.actions.length - active.length} unchanged`,
+              ...active.slice(0, 15).map((a) => `  ${a.kind.toUpperCase().padEnd(13)} ${a.srcRel} -> ${a.dstRel} (${a.reason})`),
+            ];
+            if (active.length > 15) lines.push(`  … +${active.length - 15} more`);
+            pushItem({
+              kind: 'tool',
+              tool: 'Sync',
+              args: `${positional[0]} -> ${positional[1]} (${mode}${dryRun ? ' · dry-run' : ''})`,
+              lines,
+              status: syncPlan.abortedByCircuitBreaker ? 'err' : 'ok',
+            });
+            return;
+          }
+          const summary = await engine.execute(syncPlan, syncOpts);
+          const lines: string[] = [
+            ...syncPlan.warnings.map((w) => `⚠ ${w}`),
+            `transferred=${summary.uploaded} · instant=${summary.instant} · trashed=${summary.trashed} · conflicts=${summary.conflicts} · skipped=${summary.skipped} · failed=${summary.failed}`,
+          ];
+          pushItem({
+            kind: 'tool',
+            tool: 'Sync',
+            args: `${positional[0]} -> ${positional[1]} (${mode})`,
+            lines,
+            status: summary.failed > 0 ? 'err' : 'ok',
+          });
+        } finally {
+          await srcStore.close?.();
+          await dstStore.close?.();
+          db.close();
+        }
+      } catch (err) {
+        pushItem({
+          kind: 'tool',
+          tool: 'Sync',
+          args: `${positional[0]} -> ${positional[1]}`,
+          lines: [err instanceof Error ? err.message : String(err)],
+          status: 'err',
+        });
+      } finally {
+        setBusy(false);
+      }
+      return;
     }
 
     if (text.startsWith('/undo')) {

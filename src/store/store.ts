@@ -31,6 +31,10 @@ export interface Store {
   move(nodeId: string, dstParentId: string, newName?: string): Promise<string>;
   rename(nodeId: string, newName: string): Promise<string>;
   put(parentId: string, name: string, data: string | Buffer): Promise<string>;
+  /** Write or overwrite a file (used by sync/bisync updates). Defaults to `put` when omitted. */
+  putOverwrite?(parentId: string, name: string, data: string | Buffer): Promise<string>;
+  /** Read raw file bytes (used for cross-store sync A->B / B->A). */
+  read?(nodeId: string): Promise<Buffer>;
   remove(nodeId: string): Promise<void>;
   exists(nodeId: string): Promise<boolean>;
   close?(): Promise<void> | void;

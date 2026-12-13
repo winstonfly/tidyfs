@@ -64,6 +64,18 @@ export interface SyncTaskRecord {
   status: SyncTaskStatus;
   updatedAt: string;
 }
+
+export interface BisyncStateRecord {
+  pairId: string;
+  relPath: string;
+  aSize: number;
+  aMtime: string;
+  aHash: string;
+  bSize: number;
+  bMtime: string;
+  bHash: string;
+  syncedAt: string;
+}
 export function defaultDbPath(): string {
   return path.join(homedir(), '.tidyfs', 'tidyfs.db');
 }
@@ -140,6 +152,19 @@ CREATE TABLE IF NOT EXISTS sync_tasks (
   uploaded_parts TEXT NOT NULL DEFAULT '',
   status         TEXT NOT NULL,
   updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bisync_state (
+  pair_id    TEXT NOT NULL,
+  rel_path   TEXT NOT NULL,
+  a_size     INTEGER NOT NULL,
+  a_mtime    TEXT NOT NULL,
+  a_hash     TEXT NOT NULL DEFAULT '',
+  b_size     INTEGER NOT NULL,
+  b_mtime    TEXT NOT NULL,
+  b_hash     TEXT NOT NULL DEFAULT '',
+  synced_at  TEXT NOT NULL,
+  PRIMARY KEY (pair_id, rel_path)
 );
 `);
   }
@@ -484,5 +509,61 @@ CREATE TABLE IF NOT EXISTS sync_tasks (
       status: String(r.status) as SyncTaskStatus,
       updatedAt: String(r.updated_at),
     };
+  }
+
+  listBisyncState(pairId: string): Map<string, BisyncStateRecord> {
+    const rows = this.db
+      .prepare(
+        `SELECT pair_id, rel_path, a_size, a_mtime, a_hash, b_size, b_mtime, b_hash, synced_at
+         FROM bisync_state WHERE pair_id = ?`,
+      )
+      .all(pairId) as Record<string, unknown>[];
+    const map = new Map<string, BisyncStateRecord>();
+    for (const r of rows) {
+      const rec: BisyncStateRecord = {
+        pairId: String(r.pair_id),
+        relPath: String(r.rel_path),
+        aSize: Number(r.a_size),
+        aMtime: String(r.a_mtime),
+        aHash: String(r.a_hash ?? ''),
+        bSize: Number(r.b_size),
+        bMtime: String(r.b_mtime),
+        bHash: String(r.b_hash ?? ''),
+        syncedAt: String(r.synced_at),
+      };
+      map.set(rec.relPath, rec);
+    }
+    return map;
+  }
+
+  upsertBisyncState(rec: BisyncStateRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO bisync_state (pair_id, rel_path, a_size, a_mtime, a_hash, b_size, b_mtime, b_hash, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(pair_id, rel_path) DO UPDATE SET
+           a_size = excluded.a_size,
+           a_mtime = excluded.a_mtime,
+           a_hash = excluded.a_hash,
+           b_size = excluded.b_size,
+           b_mtime = excluded.b_mtime,
+           b_hash = excluded.b_hash,
+           synced_at = excluded.synced_at`,
+      )
+      .run(
+        rec.pairId,
+        rec.relPath,
+        rec.aSize,
+        rec.aMtime,
+        rec.aHash,
+        rec.bSize,
+        rec.bMtime,
+        rec.bHash,
+        rec.syncedAt,
+      );
+  }
+
+  deleteBisyncState(pairId: string, relPath: string): void {
+    this.db.prepare('DELETE FROM bisync_state WHERE pair_id = ? AND rel_path = ?').run(pairId, relPath);
   }
 }

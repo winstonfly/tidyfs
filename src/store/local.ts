@@ -199,6 +199,22 @@ export class LocalStore implements Store {
     return targetId;
   }
 
+  async putOverwrite(parentId: string, name: string, data: string | Buffer): Promise<string> {
+    if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) {
+      throw new Error(`Invalid file name: ${name}`);
+    }
+    const targetId = normalizeNodeId(path.posix.join(normalizeNodeId(parentId), name));
+    const abs = this.safeAbs(targetId);
+    await fs.mkdir(path.dirname(abs), { recursive: true });
+    await fs.writeFile(abs, data);
+    return targetId;
+  }
+
+  async read(nodeId: string): Promise<Buffer> {
+    const abs = this.safeAbs(nodeId);
+    return fs.readFile(abs);
+  }
+
   async remove(nodeId: string): Promise<void> {
     const norm = normalizeNodeId(nodeId);
     if (norm === '/') {

@@ -193,6 +193,17 @@ export class S3Store implements Store {
     return targetId;
   }
 
+  async putOverwrite(parentId: string, name: string, data: string | Buffer): Promise<string> {
+    return this.put(parentId, name, data);
+  }
+
+  async read(nodeId: string): Promise<Buffer> {
+    const key = this.keyFor(nodeId);
+    const res = await this.signedFetch('GET', key);
+    if (!res.ok) throw new Error(`S3 GetObject failed: HTTP ${res.status}`);
+    return Buffer.from(await res.arrayBuffer());
+  }
+
   async remove(nodeId: string): Promise<void> {
     const key = this.keyFor(nodeId);
     const res = await this.signedFetch('DELETE', key);

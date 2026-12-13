@@ -141,6 +141,16 @@ export class WebDAVStore implements Store {
     return targetId;
   }
 
+  async putOverwrite(parentId: string, name: string, data: string | Buffer): Promise<string> {
+    return this.put(parentId, name, data);
+  }
+
+  async read(nodeId: string): Promise<Buffer> {
+    const res = await fetch(this.urlFor(nodeId), { method: 'GET', headers: this.headers() });
+    if (!res.ok) throw new Error(`WebDAV GET ${nodeId} failed: HTTP ${res.status}`);
+    return Buffer.from(await res.arrayBuffer());
+  }
+
   async remove(nodeId: string): Promise<void> {
     const res = await fetch(this.urlFor(nodeId), { method: 'DELETE', headers: this.headers() });
     if (!res.ok && res.status !== 404) {
