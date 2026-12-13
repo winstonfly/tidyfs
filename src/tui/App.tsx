@@ -127,10 +127,10 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
   const [timeline, setTimeline] = useState<TimelineItem[]>([]);
   const [liveExec, setLiveExec] = useState<LiveExecution | null>(null);
 
-  // Interactive approval / op-toggle / inline-refine / yaml-distill state
+  // Interactive approval / op-toggle / inline-refine / confirm-apply / yaml-distill state
   const [pending, setPending] = useState<PendingPlan | null>(null);
   const [pendingYaml, setPendingYaml] = useState<DistillResult | null>(null);
-  const [uiMode, setUiMode] = useState<'input' | 'approve' | 'review' | 'refine' | 'approve-yaml'>('input');
+  const [uiMode, setUiMode] = useState<'input' | 'approve' | 'confirm-apply' | 'review' | 'refine' | 'approve-yaml'>('input');
   const [refineInput, setRefineInput] = useState('');
   const [menuIdx, setMenuIdx] = useState(0); // 0=Apply, 1=Review, 2=Refine, 3=Distill YAML, 4=Cancel
   const [reviewCursor, setReviewCursor] = useState(0);
@@ -508,6 +508,15 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
 
       if (!pending) return;
 
+      if (uiMode === 'confirm-apply') {
+        if (ch === 'y' || ch === 'Y') {
+          void executePending(pending, excludedIds);
+        } else if (ch === 'n' || ch === 'N' || key.escape) {
+          setUiMode('approve');
+        }
+        return;
+      }
+
       if (uiMode === 'approve') {
         if (key.upArrow) {
           setMenuIdx((i) => (i + 4) % 5);
@@ -515,8 +524,8 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
           setMenuIdx((i) => (i + 1) % 5);
         } else if (key.tab) {
           setExpandDiff((v) => !v);
-        } else if (ch === '1' || ch === 'y' || ch === 'Y') {
-          void executePending(pending, excludedIds);
+        } else if (ch === '1') {
+          setUiMode('confirm-apply');
         } else if (ch === '2') {
           setReviewCursor(0);
           setUiMode('review');
@@ -531,7 +540,7 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
           setExcludedIds(new Set());
           setUiMode('input');
         } else if (key.return) {
-          if (menuIdx === 0) void executePending(pending, excludedIds);
+          if (menuIdx === 0) setUiMode('confirm-apply');
           else if (menuIdx === 1) {
             setReviewCursor(0);
             setUiMode('review');
@@ -571,7 +580,7 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
             });
           }
         } else if (key.return) {
-          void executePending(pending, excludedIds);
+          setUiMode('confirm-apply');
         } else if (key.escape || ch === 'q') {
           setUiMode('approve');
         }
@@ -1211,7 +1220,7 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
       )}
 
       {/* Claude-style Interactive Diff & Approval Menu */}
-      {pending && (uiMode === 'approve' || uiMode === 'refine') && (
+      {pending && (uiMode === 'approve' || uiMode === 'confirm-apply' || uiMode === 'refine') && (
         <Box borderStyle="round" borderColor={BRAND} paddingX={1} flexDirection="column" marginBottom={1}>
           <Box justifyContent="space-between">
             <Text bold color={BRAND}>
@@ -1248,7 +1257,16 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
             )}
           </Box>
 
-          {uiMode === 'approve' ? (
+          {uiMode === 'confirm-apply' ? (
+            <Box borderStyle="single" borderColor="yellow" paddingX={1} flexDirection="column">
+              <Text bold color="yellow">
+                Confirm execution: apply {selectedCount} file ops to {resolvedRoot}?
+              </Text>
+              <Text>
+                Press <Text bold color="green">[y]</Text> to execute now, or <Text bold>[n / Esc]</Text> to go back (Enter alone will not execute).
+              </Text>
+            </Box>
+          ) : uiMode === 'approve' ? (
             <>
               <Text bold>Do you want to apply this plan?</Text>
               {[
@@ -1378,8 +1396,10 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
           {resolvedRoot} ({fileStats.files} files) · pack:{pack} · {fileStats.hasYaml ? 'tidyfs.yaml' : 'built-in'}
         </Text>
         <Text dimColor>
-          {uiMode === 'approve'
-            ? '↑↓ · Enter · r refine · s distill · Esc'
+          {uiMode === 'confirm-apply'
+            ? 'y confirm execute · n / Esc back'
+            : uiMode === 'approve'
+              ? '↑↓ · Enter · r refine · s distill · Esc'
             : uiMode === 'review'
               ? '↑↓ · Space toggle · Enter · Esc'
               : uiMode === 'refine'
