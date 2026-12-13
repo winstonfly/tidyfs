@@ -16,13 +16,58 @@ const RE_1080 = /\b(1080p|fhd)\b/i;
 const RE_720 = /\b(720p|hd)\b/i;
 
 const ORGANIZED_MEDIA_ROOTS = new Set(['movies', 'tv', 'collections', 'anime']);
-const RE_AD_BRACKET = /[【\[][^】\]]*(?:发布|首发|www\.|\.com|\.cn|\.co|影视|剧集网|蓝光资源|高码版|帧率|字幕|音轨|配音|无台标|无水印|杜比视界|完结剧集|剧场版|原盘|港版|真人秀|国语|粤语|中字|双语|全\d+集|共\d+G|[\d.]+GB|[\d.]+TB|4k|2160p|1080p)[^】\]]*[】\]]/gi;
+const RE_AD_BRACKET = /[【\[][^】\]]*(?:发布|首发|www\.|\.com|\.cn|\.co|影视|剧集网|蓝光资源|高码|帧率|60fps|字幕|音轨|配音|无台标|无水印|杜比视界|完结剧集|剧场版|原盘|港版|真人秀|国语|粤语|中字|双语|全\d+集|共\d+G|[\d.]+GB|[\d.]+TB|4k|2160p|1080p)[^】\]]*[】\]]/gi;
 const RE_LEADING_TAG = /^(?:【[^】]+】|\[[^\]]+\])\s*/;
 const RE_YEAR = /\b((?:19|20)\d{2})\b/;
 const RE_SEASON_FOLDER = /(?:S\d{1,2}\b|第[一二三四五六七八九十\d]+季|全\d+集|完结剧集|【(?:国产剧|国剧|美剧|韩剧|日剧|英剧|港剧|台剧)】)/i;
 const RE_COLLECTION_FOLDER = /(?:合集|全集|合辑|系列|六部曲|三部曲|\d+部高分|\d+部\(|作品合集)/i;
 const RE_ANIME_FOLDER = /(?:【(?:动漫|动画)】|\bAnime\b)/i;
 const RE_MEDIA_HINT = /(?:2160p|1080p|1080i|720p|4k|uhd|blu-?ray|web-?dl|h265|h264|hevc|x265|x264|remux|dvdrip|hdtv|\.mkv|\.mp4|\.iso|\b(?:19|20)\d{2}\b)/i;
+const RE_CJK = /[\u4e00-\u9fff]/;
+
+function extractTechSpecs(raw: string): string {
+  const tags: string[] = [];
+
+  // 1. Resolution
+  if (/\b(?:2160p|4k|uhd)\b/i.test(raw) || /4K/.test(raw)) tags.push('2160p');
+  else if (/\b1080p\b/i.test(raw)) tags.push('1080p');
+  else if (/\b1080i\b/i.test(raw)) tags.push('1080i');
+  else if (/\b720p\b/i.test(raw)) tags.push('720p');
+
+  // 2. Dynamic Range
+  if (/(?:\bDV\b|杜比视界|Dolby[\s.]?Vision)/i.test(raw)) tags.push('DV');
+  else if (/\bHDR10\+/i.test(raw)) tags.push('HDR10+');
+  else if (/\bHDR\b/i.test(raw)) tags.push('HDR');
+
+  // 3. High Frame Rate
+  if (/(?:60\s*fps|60帧)/i.test(raw)) tags.push('60fps');
+  else if (/(?:120\s*fps|120帧)/i.test(raw)) tags.push('120fps');
+
+  // 4. Source
+  if (/\bRemux\b/i.test(raw)) tags.push('Remux');
+  else if (/\bUHD[\s.]?Blu-?Ray\b/i.test(raw) || /UHD蓝光/.test(raw)) tags.push('UHD BluRay');
+  else if (/\bBlu-?Ray\b/i.test(raw) || /\bBD1080/i.test(raw)) tags.push('BluRay');
+  else if (/\bWEB-?DL\b/i.test(raw)) tags.push('WEB-DL');
+  else if (/\bHDTV\b/i.test(raw)) tags.push('HDTV');
+  else if (/\bDVDRip\b/i.test(raw)) tags.push('DVDRip');
+  if (/\.iso\b/i.test(raw)) tags.push('ISO');
+
+  // 5. Video Codec
+  if (/\bHEVC\b/i.test(raw)) tags.push('HEVC');
+  else if (/\b[Hx]\.?265\b/i.test(raw)) tags.push('H265');
+  else if (/\b[Hx]\.?264\b/i.test(raw)) tags.push('H264');
+  else if (/\bAVC\b/i.test(raw)) tags.push('AVC');
+
+  // 6. Audio
+  if (/\bTrueHD[\s.]?.*Atmos\b/i.test(raw)) tags.push('TrueHD Atmos');
+  else if (/\bAtmos\b/i.test(raw)) tags.push('Atmos');
+  else if (/\bDTS-?HD[\s.]?MA/i.test(raw)) tags.push('DTS-HD MA');
+  else if (/\bDTS\b/i.test(raw)) tags.push('DTS');
+  else if (/\bDDP/i.test(raw)) tags.push('DDP');
+  else if (/\bLPCM/i.test(raw)) tags.push('LPCM');
+
+  return tags.length > 0 ? `[${tags.join(' ')}]` : '';
+}
 
 function stripFolderAds(raw: string): string {
   let s = raw.trim();
@@ -32,16 +77,26 @@ function stripFolderAds(raw: string): string {
   while (RE_LEADING_TAG.test(s)) {
     s = s.replace(RE_LEADING_TAG, '');
   }
-  // Strip trailing file extension if folder was named after a file (e.g. ".mkv", ".iso", ".mp4")
+  // Strip trailing file extension if folder was named after a file
   s = s.replace(/\.(?:mkv|mp4|iso|avi|ts)$/i, '');
-  // Cut off technical release specs starting at resolution/codec/year when preceded by title
-  const specCut = /\s*[.\s_-]+(?:2160p|1080p|1080i|720p|4K|UHD|Blu-?Ray|WEB-DL|HR-HDTV|DVDRip|HDTV|NEW\.REMASTERED|KOREAN)\b.*$/i;
+  // Cut off technical release specs
+  const specCut = /\s*[.\s_-]+(?:2160p|1080p|1080i|720p|4K|UHD|Blu-?Ray|WEB-DL|HR-HDTV|DVDRip|HDTV|NEW\.REMASTERED|KOREAN|全\d+集|BD1080P)\b.*$/i;
   s = s.replace(specCut, '');
-  // Clean dots/underscores if title has no CJK characters or mixed release dots
+  s = s.replace(/全\d+集.*$/i, '');
   s = s.replaceAll('_', ' ').replace(/\.+/g, ' ').replace(/\s+/g, ' ').trim();
-  // Strip trailing punctuation/dashes
   s = s.replace(/[\s\-–—.]+$/, '').trim();
-  return s;
+
+  // If title starts with a Chinese primary title followed by a duplicate English subtitle
+  // (e.g. "芳华 Youth" or "拯救大兵瑞恩 Saving Private Ryan"), keep the clean primary Chinese title
+  // for optimal TMDB/Emby/Jellyfin/Infuse scraping accuracy.
+  if (RE_CJK.test(s)) {
+    const zhPrimary = /^([\u4e00-\u9fff0-9：:·《》\-\s]+?(?:第[一二三四五六七八九十\d]+季)?(?:\s*II|\s*III|\s*IV|\s*\d+)?)\s+[A-Za-z][A-Za-z0-9\s:'\-]{2,}$/.exec(s);
+    if (zhPrimary && zhPrimary[1].trim().length >= 2) {
+      s = zhPrimary[1].trim();
+    }
+  }
+
+  return s.replace(/[\s\-–—.]+$/, '').trim();
 }
 
 function classifyMediaFolder(name: string): { dstDir: string; cleanName: string; confidence: number; reason: string } | null {
@@ -52,6 +107,7 @@ function classifyMediaFolder(name: string): { dstDir: string; cleanName: string;
 
   const yearMatch = RE_YEAR.exec(name);
   const year = yearMatch?.[1] ?? '';
+  const specs = extractTechSpecs(name);
 
   if (RE_ANIME_FOLDER.test(name)) {
     const clean = stripFolderAds(name) || name;
@@ -75,7 +131,8 @@ function classifyMediaFolder(name: string): { dstDir: string; cleanName: string;
     else if (seasonMatch && !finalName.toLowerCase().includes(seasonMatch[1].toLowerCase())) {
       finalName = `${finalName} ${seasonMatch[1].toUpperCase()}`;
     }
-    return { dstDir: '/TV', cleanName: finalName, confidence: 0.94, reason: 'Matched TV series folder rule' };
+    if (specs) finalName = `${finalName} ${specs}`;
+    return { dstDir: '/TV', cleanName: finalName, confidence: 0.95, reason: 'Matched TV folder (clean title + [specs])' };
   }
 
   // Movie folder
@@ -84,8 +141,9 @@ function classifyMediaFolder(name: string): { dstDir: string; cleanName: string;
     clean = clean.replace(new RegExp(`[.\\s_-]*${year}.*$`), '').trim();
   }
   if (!clean) return null;
-  const finalName = year ? `${clean} (${year})` : clean;
-  return { dstDir: '/Movies', cleanName: finalName, confidence: 0.93, reason: 'Matched movie folder rule (cleaned ad tags)' };
+  let finalName = year ? `${clean} (${year})` : clean;
+  if (specs) finalName = `${finalName} ${specs}`;
+  return { dstDir: '/Movies', cleanName: finalName, confidence: 0.95, reason: 'Matched movie folder (clean title + [specs])' };
 }
 
 function cleanTitle(raw: string): string {

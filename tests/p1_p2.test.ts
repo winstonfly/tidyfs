@@ -344,8 +344,8 @@ describe('tidyfs P1 & P2 features', () => {
       .filter((o) => o.kind === 'move')
       .map((o) => (JSON.parse(o.payloadJson) as { dstPath: string }).dstPath);
 
-    expect(dstPaths).toContain('/Movies/飞驰人生3 Pegasus 3 (2026)');
-    expect(dstPaths).toContain('/TV/庆余年 第二季 (2024)');
+    expect(dstPaths).toContain('/Movies/飞驰人生3 (2026) [2160p DV WEB-DL]');
+    expect(dstPaths).toContain('/TV/庆余年 第二季 (2024) [2160p DV]');
     expect(dstPaths).toContain('/Collections/100部高分推理悬疑电影978 21GB');
     expect(dstPaths).toContain('/Anime/猫和老鼠合集标清194集 59GB');
   });
