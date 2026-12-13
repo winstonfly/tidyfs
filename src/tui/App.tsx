@@ -78,6 +78,7 @@ export interface AppProps {
   targetDir: string;
   dbPath?: string;
   initialPack?: string;
+  autoScanOnStart?: boolean;
 }
 
 function renderProgressBar(current: number, total: number, width = 22): string {
@@ -101,9 +102,10 @@ function Spinner({ color = BRAND }: { color?: string }): React.ReactElement {
   return <Text color={color}>{SPINNER_FRAMES[idx]} </Text>;
 }
 
-export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): React.ReactElement {
+export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStart = false }: AppProps): React.ReactElement {
   const { exit } = useApp();
   const [currentTarget, setCurrentTarget] = useState(targetDir);
+  const [hasSwitchedTarget, setHasSwitchedTarget] = useState(false);
   const isRemoteTarget = useMemo(
     () => /^([A-Za-z0-9_-]+:|115:\/\/|webdav:\/\/|s3:\/\/|https?:\/\/)/.test(currentTarget.trim()),
     [currentTarget],
@@ -193,6 +195,19 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
   };
 
   useEffect(() => {
+    // 0ms instant startup when invoked as bare `tidyfs`: don't blindly scan huge cwd like ~/workspc!
+    if (!autoScanOnStart && !hasSwitchedTarget) {
+      void loadGlobalConfig().then((cfg) => {
+        const remotes = Object.keys(cfg.remotes ?? {});
+        const hint =
+          remotes.length > 0
+            ? `Configured remotes: ${remotes.join(', ')}  (try: cd ${remotes[0]})`
+            : 'Try: cd ~/Downloads  or  /scan  to index the current directory.';
+        pushItem({ kind: 'hint', text: hint });
+      });
+      return;
+    }
+
     setBusy(true);
     setBusyLabel(isRemoteTarget ? `Connecting to ${resolvedRoot} (loading Shadow FS)...` : 'Indexing directory into Shadow FS...');
     refreshScan(false, isRemoteTarget)
@@ -220,7 +235,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
         });
       })
       .finally(() => setBusy(false));
-  }, [resolvedRoot]);
+  }, [resolvedRoot, hasSwitchedTarget]);
 
   const executePending = async (target: PendingPlan, excluded: Set<string>): Promise<void> => {
     setUiMode('input');
@@ -919,6 +934,7 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
       }
       setPending(null);
       setExcludedIds(new Set());
+      setHasSwitchedTarget(true);
       setCurrentTarget(nextTarget);
       return;
     }

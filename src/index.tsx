@@ -72,7 +72,8 @@ async function main(): Promise<void> {
   const isHelpOrVersion = args.includes('-h') || args.includes('--help') || args.includes('-V') || args.includes('--version');
   if (!isHelpOrVersion && (!firstArg || (!firstArg.startsWith('-') && !SUBCOMMANDS.has(firstArg)))) {
     const targetDir = firstArg || process.cwd();
-    const { waitUntilExit } = render(React.createElement(App, { targetDir }));
+    const autoScanOnStart = Boolean(firstArg);
+    const { waitUntilExit } = render(React.createElement(App, { targetDir, autoScanOnStart }));
     await waitUntilExit();
     return;
   }

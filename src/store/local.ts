@@ -73,7 +73,16 @@ export class LocalStore implements Store {
       const entries = await fs.readdir(curAbs, { withFileTypes: true });
       for (const entry of entries) {
         const name = entry.name;
-        if (entry.isDirectory() && (name === '.tidyfs' || name === '.git' || name === 'node_modules' || name === '__pycache__')) {
+        if (
+          entry.isDirectory() &&
+          (name === '.tidyfs' ||
+            name === '.git' ||
+            name === 'node_modules' ||
+            name === '__pycache__' ||
+            name === '.build' ||
+            name === 'target' ||
+            name === '.venv')
+        ) {
           continue;
         }
         if (ignoreTrash && entry.isDirectory() && name === TRASH_DIR_NAME) continue;
