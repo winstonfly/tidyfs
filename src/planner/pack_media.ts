@@ -179,13 +179,25 @@ export async function planMedia(req: PlanRequest, nodes: FileNode[], b: PlanBuil
 
   // If this is a shallow cloud listing (e.g. 115 max_depth=1) or contains top-level movie/TV release folders,
   // organize those folders directly when no nested video files were scanned inside them.
+  const claimedFolderDst = new Map<string, number>();
   for (const dirNode of topLevelDirs) {
     const hasScannedChildren = filesByDir.has(normalizeNodeId(dirNode.relPath));
     if (hasScannedChildren) continue;
     const classified = classifyMediaFolder(dirNode.name);
-    if (classified) {
-      b.move(dirNode, classified.dstDir, classified.cleanName, classified.confidence, classified.reason);
+    if (!classified) continue;
+
+    let finalName = classified.cleanName;
+    let conf = classified.confidence;
+    let reason = classified.reason;
+    const baseKey = normalizeNodeId(path.posix.join(classified.dstDir, finalName)).toLowerCase();
+    const count = (claimedFolderDst.get(baseKey) ?? 0) + 1;
+    claimedFolderDst.set(baseKey, count);
+    if (count > 1) {
+      finalName = `${finalName} (${count})`;
+      conf = 0.78;
+      reason = `${reason} (duplicate name disambiguated #${count} — please review)`;
     }
+    b.move(dirNode, classified.dstDir, finalName, conf, reason);
   }
 
   const movieGroups = new Map<string, MovieCandidate[]>();
