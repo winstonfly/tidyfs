@@ -132,6 +132,7 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
   const [pendingYaml, setPendingYaml] = useState<DistillResult | null>(null);
   const [uiMode, setUiMode] = useState<'input' | 'approve' | 'confirm-apply' | 'review' | 'refine' | 'approve-yaml'>('input');
   const [refineInput, setRefineInput] = useState('');
+  const [confirmInput, setConfirmInput] = useState('');
   const [menuIdx, setMenuIdx] = useState(0); // 0=Apply, 1=Review, 2=Refine, 3=Distill YAML, 4=Cancel
   const [reviewCursor, setReviewCursor] = useState(0);
   const [excludedIds, setExcludedIds] = useState<Set<string>>(new Set());
@@ -455,6 +456,30 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
     }
   };
 
+  const handleConfirmSubmit = async (raw: string): Promise<void> => {
+    const text = raw.trim();
+    setConfirmInput('');
+    if (!pending) {
+      setUiMode('input');
+      return;
+    }
+    if (!text) {
+      // Bare Enter never executes by accident
+      return;
+    }
+    const lower = text.toLowerCase();
+    if (lower === 'y' || lower === 'yes' || lower === '确认' || lower === '执行' || lower === '同意') {
+      await executePending(pending, excludedIds);
+      return;
+    }
+    if (lower === 'n' || lower === 'no' || lower === '取消' || lower === '返回') {
+      setUiMode('approve');
+      return;
+    }
+    // Any other free-form text is treated as an inline refinement instruction!
+    await handleRefineSubmit(text);
+  };
+
   // Keyboard handling for Claude-style Approval Menu, Op Toggle Review, and YAML Distill Approval
   useInput(
     (ch, key) => {
@@ -463,6 +488,14 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
       if (uiMode === 'refine') {
         if (key.escape) {
           setRefineInput('');
+          setUiMode('approve');
+        }
+        return;
+      }
+
+      if (uiMode === 'confirm-apply') {
+        if (key.escape) {
+          setConfirmInput('');
           setUiMode('approve');
         }
         return;
@@ -507,15 +540,6 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
       }
 
       if (!pending) return;
-
-      if (uiMode === 'confirm-apply') {
-        if (ch === 'y' || ch === 'Y') {
-          void executePending(pending, excludedIds);
-        } else if (ch === 'n' || ch === 'N' || key.escape) {
-          setUiMode('approve');
-        }
-        return;
-      }
 
       if (uiMode === 'approve') {
         if (key.upArrow) {
@@ -1260,11 +1284,21 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
           {uiMode === 'confirm-apply' ? (
             <Box borderStyle="single" borderColor="yellow" paddingX={1} flexDirection="column">
               <Text bold color="yellow">
-                Confirm execution: apply {selectedCount} file ops to {resolvedRoot}?
+                Confirm: apply {selectedCount} file ops to {resolvedRoot}?
               </Text>
-              <Text>
-                Press <Text bold color="green">[y]</Text> to execute now, or <Text bold>[n / Esc]</Text> to go back (Enter alone will not execute).
-              </Text>
+              <Box>
+                <Text bold color="yellow">
+                  Approve ❯{' '}
+                </Text>
+                <TextInput
+                  value={confirmInput}
+                  onChange={setConfirmInput}
+                  onSubmit={(val) => {
+                    void handleConfirmSubmit(val);
+                  }}
+                  placeholder='Type "y"/"执行" to apply, "n" to go back, or any refinement (e.g. 别动 xxx)...'
+                />
+              </Box>
             </Box>
           ) : uiMode === 'approve' ? (
             <>
