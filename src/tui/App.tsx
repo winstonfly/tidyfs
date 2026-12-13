@@ -3,6 +3,13 @@ import * as path from 'node:path';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Box, Text, useApp, useInput } from 'ink';
 import TextInput from 'ink-text-input';
+import {
+  formatSettingsYAML,
+  loadGlobalConfig,
+  removeRemote,
+  setConfigValue,
+  unsetConfigValue,
+} from '../config/config.js';
 import type { OpRecord, PlanRecord } from '../db/sqlite.js';
 import { TidyDB } from '../db/sqlite.js';
 import { buildDiffLines, type DiffLine } from '../harness/diff.js';
@@ -28,6 +35,7 @@ const SLASH_COMMANDS = [
   { cmd: '/init', desc: 'Create starter tidyfs.yaml rules in target directory' },
   { cmd: '/log', desc: 'Show recent transaction history' },
   { cmd: '/undo', desc: 'Roll back latest (or specified) applied transaction' },
+  { cmd: '/settings', desc: 'View or update settings dynamically (/settings set <key> <val>)' },
   { cmd: '/help', desc: 'Show keyboard shortcuts & slash commands' },
   { cmd: '/exit', desc: 'Quit tidyfs' },
 ];
@@ -800,6 +808,68 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     if (text.startsWith('/undo')) {
       const argTx = text.split(/\s+/)[1];
       await runUndo(argTx);
+      return;
+    }
+
+    if (text.startsWith('/settings')) {
+      const rest = text.slice('/settings'.length).trim();
+      const parts = rest.split(/\s+/).filter(Boolean);
+      try {
+        if (parts.length === 0 || parts[0] === 'show') {
+          const cfg = await loadGlobalConfig();
+          const lines = formatSettingsYAML(cfg).trim().split('\n').slice(0, 16);
+          pushItem({ kind: 'tool', tool: 'Settings', args: 'show', lines, status: 'ok' });
+          return;
+        }
+        if (parts[0] === 'set' && parts.length >= 3) {
+          const key = parts[1];
+          const val = rest.slice(rest.indexOf(key) + key.length).trim();
+          const saved = await setConfigValue(key, val);
+          const display = /key|token|secret|cookie|pass/i.test(key) ? '**** (masked)' : JSON.stringify(saved);
+          pushItem({
+            kind: 'tool',
+            tool: 'Settings',
+            args: `set ${key}`,
+            lines: [`Saved ${key} = ${display} (persisted to ~/.tidyfs/config.yaml)`],
+            status: 'ok',
+          });
+          return;
+        }
+        if (parts[0] === 'unset' && parts.length >= 2) {
+          const ok = await unsetConfigValue(parts[1]);
+          pushItem({
+            kind: 'tool',
+            tool: 'Settings',
+            args: `unset ${parts[1]}`,
+            lines: [ok ? `Removed ${parts[1]}` : `Key "${parts[1]}" not found`],
+            status: 'ok',
+          });
+          return;
+        }
+        if (parts[0] === 'remote' && parts[1] === 'rm' && parts[2]) {
+          const ok = await removeRemote(parts[2]);
+          pushItem({
+            kind: 'tool',
+            tool: 'Settings',
+            args: `remote rm ${parts[2]}`,
+            lines: [ok ? `Removed remote "${parts[2]}"` : `Remote "${parts[2]}" not found`],
+            status: 'ok',
+          });
+          return;
+        }
+        pushItem({
+          kind: 'hint',
+          text: 'Usage: /settings | /settings set <key> <value> | /settings unset <key> | /settings remote rm <alias>',
+        });
+      } catch (err: unknown) {
+        pushItem({
+          kind: 'tool',
+          tool: 'Settings',
+          args: rest,
+          lines: [err instanceof Error ? err.message : String(err)],
+          status: 'err',
+        });
+      }
       return;
     }
 

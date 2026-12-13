@@ -1,3 +1,5 @@
+import { loadGlobalConfigSync } from '../config/config.js';
+
 export interface TMDBMovie {
   id: number;
   title: string;
@@ -25,9 +27,10 @@ export interface TMDBConfig {
 }
 
 export function loadTMDBConfigFromEnv(): TMDBConfig {
+  const cfg = loadGlobalConfigSync().tmdb;
   return {
-    apiKey: (process.env.TIDYFS_TMDB_API_KEY || process.env.TMDB_API_KEY || '').trim(),
-    language: (process.env.TIDYFS_TMDB_LANG || 'zh-CN').trim(),
+    apiKey: (process.env.TIDYFS_TMDB_API_KEY || process.env.TMDB_API_KEY || cfg?.apiKey || '').trim(),
+    language: (process.env.TIDYFS_TMDB_LANG || cfg?.language || 'zh-CN').trim(),
     baseUrl: (process.env.TIDYFS_TMDB_BASE_URL || 'https://api.themoviedb.org/3').trim().replace(/\/+$/, ''),
   };
 }

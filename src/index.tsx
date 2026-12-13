@@ -5,6 +5,16 @@ import * as readline from 'node:readline/promises';
 import { Command } from 'commander';
 import { render } from 'ink';
 import React from 'react';
+import {
+  defaultConfigPath,
+  formatSettingsYAML,
+  loadGlobalConfig,
+  removeRemote,
+  setConfigValue,
+  unsetConfigValue,
+  upsertRemote,
+  type RemoteConfig,
+} from './config/config.js';
 import { TidyDB } from './db/sqlite.js';
 import { formatDiff } from './harness/diff.js';
 import { Executor, gcTrash } from './harness/executor.js';
@@ -38,6 +48,7 @@ const SUBCOMMANDS = new Set([
   'sync',
   'watch',
   'driver',
+  'settings',
   'help',
 ]);
 
@@ -475,6 +486,83 @@ async function main(): Promise<void> {
       } finally {
         await driver.close();
       }
+    });
+
+  const settingsCmd = program
+    .command('settings')
+    .description('View and update tidyfs settings & remote aliases dynamically (auto-saved to ~/.tidyfs/config.yaml)')
+    .action(async () => {
+      const cfg = await loadGlobalConfig();
+      console.log(`Config file: ${defaultConfigPath()}\n`);
+      process.stdout.write(formatSettingsYAML(cfg));
+    });
+
+  settingsCmd
+    .command('show')
+    .description('Show current settings with secrets masked')
+    .action(async () => {
+      const cfg = await loadGlobalConfig();
+      console.log(`Config file: ${defaultConfigPath()}\n`);
+      process.stdout.write(formatSettingsYAML(cfg));
+    });
+
+  settingsCmd
+    .command('set <key> <value>')
+    .description('Set a config key (e.g. llm.apiKey, llm.model, tmdb.apiKey, defaults.pack, remotes.my115.config.qps)')
+    .action(async (key: string, value: string) => {
+      const val = await setConfigValue(key, value);
+      const display = /key|token|secret|cookie|pass/i.test(key) ? '**** (masked)' : JSON.stringify(val);
+      console.log(`Saved ${key} = ${display} -> ${defaultConfigPath()}`);
+    });
+
+  settingsCmd
+    .command('unset <key>')
+    .description('Remove a config key')
+    .action(async (key: string) => {
+      const removed = await unsetConfigValue(key);
+      console.log(removed ? `Removed ${key} from ${defaultConfigPath()}` : `Key "${key}" not found.`);
+    });
+
+  const remoteSub = settingsCmd.command('remote').description('Add or remove named remote storage aliases');
+
+  remoteSub
+    .command('add <alias>')
+    .description('Add or update a remote alias (e.g. my115_movies)')
+    .option('--driver <cmd>', 'External TSP v1 driver command/binary path')
+    .option('--root-cid <cid>', '115 folder CID (sets config.root_cid)')
+    .option('--qps <n>', 'Rate limit QPS (sets config.qps)', '1.5')
+    .option('--uri <uri>', 'Built-in URI target (e.g. webdav://..., s3://..., /local/path)')
+    .option('--config <json>', 'Extra JSON config merged into driver config')
+    .action(
+      async (
+        alias: string,
+        opts: { driver?: string; rootCid?: string; qps: string; uri?: string; config?: string },
+      ) => {
+        if (!opts.driver && !opts.uri) {
+          throw new Error('Specify either --driver <path> or --uri <uri>');
+        }
+        const remote: RemoteConfig = {};
+        if (opts.uri) remote.uri = opts.uri;
+        if (opts.driver) {
+          remote.driver = opts.driver;
+          const extra = opts.config ? (JSON.parse(opts.config) as Record<string, unknown>) : {};
+          remote.config = {
+            ...(opts.rootCid !== undefined ? { root_cid: opts.rootCid } : {}),
+            qps: Number(opts.qps) || 1.5,
+            ...extra,
+          };
+        }
+        await upsertRemote(alias, remote);
+        console.log(`Saved remote "${alias.replace(/:$/, '')}:" -> ${defaultConfigPath()}`);
+      },
+    );
+
+  remoteSub
+    .command('rm <alias>')
+    .description('Remove a remote alias')
+    .action(async (alias: string) => {
+      const removed = await removeRemote(alias);
+      console.log(removed ? `Removed remote "${alias.replace(/:$/, '')}:"` : `Remote "${alias}" not found.`);
     });
 
   program

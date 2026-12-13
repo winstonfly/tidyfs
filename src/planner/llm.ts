@@ -1,3 +1,4 @@
+import { loadGlobalConfigSync } from '../config/config.js';
 import type { PlanBuilder } from '../harness/types.js';
 import { normalizeNodeId } from '../store/local.js';
 import type { FileNode } from '../store/store.js';
@@ -9,11 +10,17 @@ export interface LLMConfig {
 }
 
 export function loadLLMConfigFromEnv(): LLMConfig {
-  const apiKey = (process.env.TIDYFS_LLM_API_KEY || process.env.OPENAI_API_KEY || '').trim();
-  const baseUrl = (process.env.TIDYFS_LLM_BASE_URL || process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1')
+  const cfg = loadGlobalConfigSync().llm;
+  const apiKey = (process.env.TIDYFS_LLM_API_KEY || process.env.OPENAI_API_KEY || cfg?.apiKey || '').trim();
+  const baseUrl = (
+    process.env.TIDYFS_LLM_BASE_URL ||
+    process.env.OPENAI_BASE_URL ||
+    cfg?.baseUrl ||
+    'https://api.openai.com/v1'
+  )
     .trim()
     .replace(/\/+$/, '');
-  const model = (process.env.TIDYFS_LLM_MODEL || 'gpt-4o-mini').trim();
+  const model = (process.env.TIDYFS_LLM_MODEL || cfg?.model || 'gpt-4o-mini').trim();
   return { apiKey, baseUrl, model };
 }
 

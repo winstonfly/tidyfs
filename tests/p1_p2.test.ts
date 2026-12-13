@@ -2,6 +2,14 @@ import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import {
+  formatSettingsYAML,
+  loadGlobalConfig,
+  removeRemote,
+  setConfigValue,
+  unsetConfigValue,
+  upsertRemote,
+} from '../src/config/config.js';
 import { TidyDB } from '../src/db/sqlite.js';
 import { Executor } from '../src/harness/executor.js';
 import { generatePlan } from '../src/planner/planner.js';
@@ -247,6 +255,35 @@ describe('tidyfs P1 & P2 features', () => {
       await fs.rm(pluginRoot, { recursive: true, force: true });
       await fs.rm(cfgDir, { recursive: true, force: true });
       await fs.rm(dbDir, { recursive: true, force: true });
+    }
+  });
+
+  it('dynamically updates settings, masks secrets, and manages remote aliases', async () => {
+    const cfgDir = await mkTempDir();
+    const cfgPath = path.join(cfgDir, 'config.yaml');
+    try {
+      await setConfigValue('llm.apiKey', 'sk-secret-1234567890', cfgPath);
+      await setConfigValue('llm.model', 'deepseek-chat', cfgPath);
+      await setConfigValue('defaults.watchIntervalSec', '180', cfgPath);
+      await upsertRemote('test115', { driver: '/usr/local/bin/tidyfs-driver-115', config: { root_cid: '123', qps: 1.5 } }, cfgPath);
+
+      const loaded = await loadGlobalConfig(cfgPath);
+      expect(loaded.llm?.apiKey).toBe('sk-secret-1234567890');
+      expect(loaded.llm?.model).toBe('deepseek-chat');
+      expect(loaded.defaults?.watchIntervalSec).toBe(180);
+      expect(loaded.remotes?.test115?.config?.root_cid).toBe('123');
+
+      const masked = formatSettingsYAML(loaded);
+      expect(masked).not.toContain('sk-secret-1234567890');
+      expect(masked).toContain('sk-s***7890');
+
+      expect(await unsetConfigValue('llm.model', cfgPath)).toBe(true);
+      expect(await removeRemote('test115', cfgPath)).toBe(true);
+      const after = await loadGlobalConfig(cfgPath);
+      expect(after.llm?.model).toBeUndefined();
+      expect(after.remotes?.test115).toBeUndefined();
+    } finally {
+      await fs.rm(cfgDir, { recursive: true, force: true });
     }
   });
 });
