@@ -143,6 +143,8 @@ Core write primitives are minimal and atomic:
   - `Store115` with batch coalescing, token-bucket rate limiter, risk backoff, and quarantine trash.
   - Multi-threaded SHA1 hashing pipeline + 115 rapid upload + `sync --organize`.
 - **Milestone 3 (Web UI, MCP & Multi-Cloud)**
-  - Embedded `go:embed` Web UI for visual diff approval, 115 QR login, and transfer telemetry.
-  - Built-in MCP Server so external agents (Claude Desktop, Cursor, etc.) can safely operate through the Harness.
-  - `S3/R2` and `WebDAV` backends.
+  - Built-in MCP Server (`tidyfs mcp`) so external agents (Claude Desktop, Cursor, etc.) can safely operate through the Harness.
+  - `S3/R2`, `WebDAV`, and `TSP v1` external storage driver plugins (`tidyfs-driver-115`).
+- **Milestone 4 (Cloud Metadata Sidecar & Downstream Player Integration)**
+  - **R2 / S3 Metadata Sidecar (`media.nfoTarget`)**: Keep 115 clean (videos + subtitles only) while writing generated `.nfo` and `meta.json` to Cloudflare R2 / S3 keyed by `movies/{tmdbid}.nfo`, `tv/{tmdbid}/S01E01.nfo`, and `by-sha1/{sha1}.json` so downstream clients (e.g. Zinora, Emby, Jellyfin) share one zero-egress global metadata cache.
+  - **Post-Apply Webhook**: Optional webhook notification after `apply` / `watch` cycles to trigger incremental library refresh in downstream media servers.
