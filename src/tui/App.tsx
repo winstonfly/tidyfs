@@ -1158,11 +1158,11 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
         }}
       </Static>
 
-      {/* Live Execution Stream (Real-time per-op progress + isolated spinner + bar) */}
+      {/* Live Execution Stream (event-driven updates only, single-line truncated -> zero flicker) */}
       {liveExec && (
-        <Box borderStyle="round" borderColor="cyan" paddingX={1} flexDirection="column" marginBottom={1}>
-          <Text>
-            <Spinner color="cyan" />
+        <Box borderStyle="round" borderColor="cyan" paddingX={1} flexDirection="column" marginTop={1} marginBottom={0}>
+          <Text wrap="truncate-end">
+            <Text color="cyan">● </Text>
             <Text bold>{liveExec.phase === 'apply' ? 'Applying' : 'Undoing'} </Text>
             <Text color="cyan">{liveExec.txId}</Text>
             <Text dimColor>
@@ -1170,9 +1170,9 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
             </Text>
           </Text>
           {liveExec.steps.slice(-8).map((s) => (
-            <Text key={s.opId}>
+            <Text key={s.opId} wrap="truncate-end">
               {'  '}
-              {s.state === 'running' && <Spinner color="cyan" />}
+              {s.state === 'running' && <Text color="cyan">▸ </Text>}
               {s.state === 'done' && <Text color="green">✓ </Text>}
               {s.state === 'reverted' && <Text color="magenta">↺ </Text>}
               {s.state === 'skipped' && <Text dimColor>⊘ </Text>}
@@ -1307,8 +1307,8 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
         </Box>
       )}
 
-      {/* Claude-style Prompt Input */}
-      {uiMode === 'input' && (
+      {/* Claude-style Prompt Input (hidden while liveExec panel is active) */}
+      {uiMode === 'input' && !liveExec && (
         <Box flexDirection="column" marginTop={1}>
           <Box borderStyle="round" borderColor={busy ? 'gray' : BRAND} paddingX={1}>
             {busy ? (
