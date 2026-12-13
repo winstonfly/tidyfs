@@ -194,8 +194,13 @@ export async function startWatcher(opts: WatchOptions): Promise<{ stop: () => Pr
     };
   }
 
-  // Remote / External Plugin low-frequency polling watch
-  const intervalSec = Math.max(10, opts.intervalSec ?? 60);
+  // Remote / External Plugin low-frequency polling watch (enforce >= 60s anti-risk floor)
+  const requestedSec = opts.intervalSec ?? 60;
+  let intervalSec = requestedSec;
+  if (intervalSec < 60) {
+    log(`[Safety Guardrail] Remote watch interval ${intervalSec}s is too aggressive; clamped to 60s to prevent cloud rate-limit/risk triggers.`);
+    intervalSec = 60;
+  }
   let lastSig: string | undefined;
   let polling = false;
 
