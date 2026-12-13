@@ -286,4 +286,67 @@ describe('tidyfs P1 & P2 features', () => {
       await fs.rm(cfgDir, { recursive: true, force: true });
     }
   });
+
+  it('classifies and cleans ad-heavy 115 media folders (movies, TV, anime, collections)', async () => {
+    const mockNodes = [
+      {
+        storeId: '115:inbox',
+        nodeId: 'cid_1',
+        parentId: '/',
+        relPath: '/【高清影视之家发布 www.BBEBBB.com】飞驰人生3[杜比视界版本][高码版].Pegasus.3.2026.2160p.WEB-DL',
+        name: '【高清影视之家发布 www.BBEBBB.com】飞驰人生3[杜比视界版本][高码版].Pegasus.3.2026.2160p.WEB-DL',
+        size: 0,
+        sha1: '',
+        isDir: true,
+        modTime: new Date().toISOString(),
+      },
+      {
+        storeId: '115:inbox',
+        nodeId: 'cid_2',
+        parentId: '/',
+        relPath: '/【高清剧集网发布 www.DDHDTV.com】庆余年 第二季[杜比视界版本][全36集].2024.2160p',
+        name: '【高清剧集网发布 www.DDHDTV.com】庆余年 第二季[杜比视界版本][全36集].2024.2160p',
+        size: 0,
+        sha1: '',
+        isDir: true,
+        modTime: new Date().toISOString(),
+      },
+      {
+        storeId: '115:inbox',
+        nodeId: 'cid_3',
+        parentId: '/',
+        relPath: '/100部高分推理悬疑电影978.21GB',
+        name: '100部高分推理悬疑电影978.21GB',
+        size: 0,
+        sha1: '',
+        isDir: true,
+        modTime: new Date().toISOString(),
+      },
+      {
+        storeId: '115:inbox',
+        nodeId: 'cid_4',
+        parentId: '/',
+        relPath: '/【动漫】猫和老鼠合集标清194集 59GB',
+        name: '【动漫】猫和老鼠合集标清194集 59GB',
+        size: 0,
+        sha1: '',
+        isDir: true,
+        modTime: new Date().toISOString(),
+      },
+    ];
+
+    const res = await generatePlan(
+      { storeId: '115:inbox', rootPath: 'my115_inbox:', pack: 'media', prompt: '' },
+      mockNodes,
+    );
+    expect(res.report.ok).toBe(true);
+    const dstPaths = res.ops
+      .filter((o) => o.kind === 'move')
+      .map((o) => (JSON.parse(o.payloadJson) as { dstPath: string }).dstPath);
+
+    expect(dstPaths).toContain('/Movies/飞驰人生3 Pegasus 3 (2026)');
+    expect(dstPaths).toContain('/TV/庆余年 第二季 (2024)');
+    expect(dstPaths).toContain('/Collections/100部高分推理悬疑电影978 21GB');
+    expect(dstPaths).toContain('/Anime/猫和老鼠合集标清194集 59GB');
+  });
 });

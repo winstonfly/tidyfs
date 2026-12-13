@@ -15,6 +15,79 @@ const RE_2160 = /\b(2160p|4k|uhd)\b/i;
 const RE_1080 = /\b(1080p|fhd)\b/i;
 const RE_720 = /\b(720p|hd)\b/i;
 
+const ORGANIZED_MEDIA_ROOTS = new Set(['movies', 'tv', 'collections', 'anime']);
+const RE_AD_BRACKET = /[【\[][^】\]]*(?:发布|首发|www\.|\.com|\.cn|\.co|影视|剧集网|蓝光资源|高码版|帧率|字幕|音轨|配音|无台标|无水印|杜比视界|完结剧集|剧场版|原盘|港版|真人秀|国语|粤语|中字|双语|全\d+集|共\d+G|[\d.]+GB|[\d.]+TB|4k|2160p|1080p)[^】\]]*[】\]]/gi;
+const RE_LEADING_TAG = /^(?:【[^】]+】|\[[^\]]+\])\s*/;
+const RE_YEAR = /\b((?:19|20)\d{2})\b/;
+const RE_SEASON_FOLDER = /(?:S\d{1,2}\b|第[一二三四五六七八九十\d]+季|全\d+集|完结剧集|【(?:国产剧|国剧|美剧|韩剧|日剧|英剧|港剧|台剧)】)/i;
+const RE_COLLECTION_FOLDER = /(?:合集|全集|合辑|系列|六部曲|三部曲|\d+部高分|\d+部\(|作品合集)/i;
+const RE_ANIME_FOLDER = /(?:【(?:动漫|动画)】|\bAnime\b)/i;
+const RE_MEDIA_HINT = /(?:2160p|1080p|1080i|720p|4k|uhd|blu-?ray|web-?dl|h265|h264|hevc|x265|x264|remux|dvdrip|hdtv|\.mkv|\.mp4|\.iso|\b(?:19|20)\d{2}\b)/i;
+
+function stripFolderAds(raw: string): string {
+  let s = raw.trim();
+  // Remove ad brackets first
+  s = s.replace(RE_AD_BRACKET, ' ');
+  // Remove remaining leading category tags like 【国产剧】【古装】
+  while (RE_LEADING_TAG.test(s)) {
+    s = s.replace(RE_LEADING_TAG, '');
+  }
+  // Strip trailing file extension if folder was named after a file (e.g. ".mkv", ".iso", ".mp4")
+  s = s.replace(/\.(?:mkv|mp4|iso|avi|ts)$/i, '');
+  // Cut off technical release specs starting at resolution/codec/year when preceded by title
+  const specCut = /\s*[.\s_-]+(?:2160p|1080p|1080i|720p|4K|UHD|Blu-?Ray|WEB-DL|HR-HDTV|DVDRip|HDTV|NEW\.REMASTERED|KOREAN)\b.*$/i;
+  s = s.replace(specCut, '');
+  // Clean dots/underscores if title has no CJK characters or mixed release dots
+  s = s.replaceAll('_', ' ').replace(/\.+/g, ' ').replace(/\s+/g, ' ').trim();
+  // Strip trailing punctuation/dashes
+  s = s.replace(/[\s\-–—.]+$/, '').trim();
+  return s;
+}
+
+function classifyMediaFolder(name: string): { dstDir: string; cleanName: string; confidence: number; reason: string } | null {
+  if (ORGANIZED_MEDIA_ROOTS.has(name.toLowerCase())) return null;
+  if (!RE_MEDIA_HINT.test(name) && !RE_SEASON_FOLDER.test(name) && !RE_COLLECTION_FOLDER.test(name) && !RE_ANIME_FOLDER.test(name)) {
+    return null;
+  }
+
+  const yearMatch = RE_YEAR.exec(name);
+  const year = yearMatch?.[1] ?? '';
+
+  if (RE_ANIME_FOLDER.test(name)) {
+    const clean = stripFolderAds(name) || name;
+    return { dstDir: '/Anime', cleanName: clean, confidence: 0.94, reason: 'Matched anime folder rule' };
+  }
+
+  if (RE_COLLECTION_FOLDER.test(name)) {
+    const clean = stripFolderAds(name) || name;
+    return { dstDir: '/Collections', cleanName: clean, confidence: 0.93, reason: 'Matched media collection folder rule' };
+  }
+
+  if (RE_SEASON_FOLDER.test(name)) {
+    let clean = stripFolderAds(name);
+    if (year) {
+      clean = clean.replace(new RegExp(`[.\\s_-]*${year}.*$`), '').trim();
+    }
+    const seasonMatch = /\b(S\d{1,2})\b/i.exec(name);
+    if (!clean) clean = name;
+    let finalName = clean;
+    if (year && !finalName.includes(year)) finalName = `${finalName} (${year})`;
+    else if (seasonMatch && !finalName.toLowerCase().includes(seasonMatch[1].toLowerCase())) {
+      finalName = `${finalName} ${seasonMatch[1].toUpperCase()}`;
+    }
+    return { dstDir: '/TV', cleanName: finalName, confidence: 0.94, reason: 'Matched TV series folder rule' };
+  }
+
+  // Movie folder
+  let clean = stripFolderAds(name);
+  if (year) {
+    clean = clean.replace(new RegExp(`[.\\s_-]*${year}.*$`), '').trim();
+  }
+  if (!clean) return null;
+  const finalName = year ? `${clean} (${year})` : clean;
+  return { dstDir: '/Movies', cleanName: finalName, confidence: 0.93, reason: 'Matched movie folder rule (cleaned ad tags)' };
+}
+
 function cleanTitle(raw: string): string {
   return raw.replaceAll('.', ' ').replaceAll('_', ' ').trim().replace(/\s+/g, ' ');
 }
@@ -87,15 +160,32 @@ interface MovieCandidate {
 export async function planMedia(req: PlanRequest, nodes: FileNode[], b: PlanBuilder): Promise<void> {
   const filesByDir = new Map<string, FileNode[]>();
   const nodeByPath = new Map<string, FileNode>();
+  const topLevelDirs: FileNode[] = [];
 
   for (const n of nodes) {
-    if (n.isDir) continue;
     const norm = normalizeNodeId(n.relPath);
     nodeByPath.set(norm, n);
+    if (n.isDir) {
+      if (n.parentId === '/' || n.parentId === '' || path.posix.dirname(norm) === '/') {
+        topLevelDirs.push(n);
+      }
+      continue;
+    }
     const dir = path.posix.dirname(norm);
     const list = filesByDir.get(dir) ?? [];
     list.push(n);
     filesByDir.set(dir, list);
+  }
+
+  // If this is a shallow cloud listing (e.g. 115 max_depth=1) or contains top-level movie/TV release folders,
+  // organize those folders directly when no nested video files were scanned inside them.
+  for (const dirNode of topLevelDirs) {
+    const hasScannedChildren = filesByDir.has(normalizeNodeId(dirNode.relPath));
+    if (hasScannedChildren) continue;
+    const classified = classifyMediaFolder(dirNode.name);
+    if (classified) {
+      b.move(dirNode, classified.dstDir, classified.cleanName, classified.confidence, classified.reason);
+    }
   }
 
   const movieGroups = new Map<string, MovieCandidate[]>();
