@@ -22,6 +22,7 @@ import { DEFAULT_RULE_FILE_NAME, defaultRuleSetTemplate, loadRuleSet } from '../
 import { loadTMDBConfigFromEnv } from '../planner/tmdb.js';
 import { openStore } from '../store/factory.js';
 import { LocalStore } from '../store/local.js';
+import { appendHistory, loadHistory, navigateHistory } from './history.js';
 
 const BRAND = '#D97757'; // Claude Code signature warm terracotta accent
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -120,6 +121,10 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
   const [activeStoreId, setActiveStoreId] = useState<string>('');
   const [pack, setPack] = useState(initialPack);
   const [input, setInput] = useState('');
+  const [inputKey, setInputKey] = useState(0);
+  const [cmdHistory, setCmdHistory] = useState<string[]>(() => loadHistory());
+  const [historyIdx, setHistoryIdx] = useState<number>(-1);
+  const [historyDraft, setHistoryDraft] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState('Scanning target...');
   const [fileStats, setFileStats] = useState({ files: 0, dirs: 0, hasYaml: false });
@@ -480,6 +485,30 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
     await handleRefineSubmit(text);
   };
 
+  // Up/Down arrow command history navigation in input mode (Claude Code / zsh style)
+  useInput(
+    (_ch, key) => {
+      if (key.upArrow) {
+        const next = navigateHistory(cmdHistory, historyIdx, input, historyDraft, 'up');
+        if (next.changed) {
+          setHistoryIdx(next.index);
+          setHistoryDraft(next.draft);
+          setInput(next.input);
+          setInputKey((k) => k + 1);
+        }
+      } else if (key.downArrow) {
+        const next = navigateHistory(cmdHistory, historyIdx, input, historyDraft, 'down');
+        if (next.changed) {
+          setHistoryIdx(next.index);
+          setHistoryDraft(next.draft);
+          setInput(next.input);
+          setInputKey((k) => k + 1);
+        }
+      }
+    },
+    { isActive: uiMode === 'input' && !busy && !liveExec },
+  );
+
   // Keyboard handling for Claude-style Approval Menu, Op Toggle Review, and YAML Distill Approval
   useInput(
     (ch, key) => {
@@ -796,8 +825,11 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
   const handleSubmit = async (raw: string): Promise<void> => {
     const text = raw.trim();
     setInput('');
+    setHistoryIdx(-1);
+    setHistoryDraft('');
     if (!text || busy) return;
 
+    setCmdHistory((prev) => appendHistory(prev, text));
     pushItem({ kind: 'user', text });
 
     const lower = text.toLowerCase();
@@ -1398,8 +1430,15 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
               <Text dimColor>{busyLabel}</Text>
             ) : (
               <TextInput
+                key={inputKey}
                 value={input}
-                onChange={setInput}
+                onChange={(val) => {
+                  setInput(val);
+                  if (historyIdx !== -1) {
+                    setHistoryIdx(-1);
+                    setHistoryDraft('');
+                  }
+                }}
                 onSubmit={(val) => {
                   void handleSubmit(val);
                 }}
