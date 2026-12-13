@@ -1,16 +1,44 @@
 {
-  "name": "tidyfs",
+  "name": "@winstonfly/tidyfs",
   "version": "0.1.0",
   "description": "AI-powered, Git-like reversible file organizer & sync harness with Claude-style interactive TUI",
+  "license": "MIT",
   "type": "module",
   "bin": {
     "tidyfs": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "cli",
+    "file-organizer",
+    "tui",
+    "mcp",
+    "ai",
+    "115",
+    "media",
+    "reversible"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/winstonfly/tidyfs.git"
+  },
+  "homepage": "https://github.com/winstonfly/tidyfs#readme",
+  "bugs": {
+    "url": "https://github.com/winstonfly/tidyfs/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "dev": "tsx src/index.tsx",
     "build": "tsc && chmod +x dist/index.js",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run build && npm test"
   },
   "engines": {
     "node": ">=22.5.0"
