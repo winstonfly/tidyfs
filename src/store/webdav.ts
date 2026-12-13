@@ -1,4 +1,6 @@
 import * as path from 'node:path';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { normalizeNodeId, TRASH_DIR_NAME } from './local.js';
 import type { Capabilities, FileNode, ScanOptions, Store } from './store.js';
 
@@ -149,6 +151,25 @@ export class WebDAVStore implements Store {
     const res = await fetch(this.urlFor(nodeId), { method: 'GET', headers: this.headers() });
     if (!res.ok) throw new Error(`WebDAV GET ${nodeId} failed: HTTP ${res.status}`);
     return Buffer.from(await res.arrayBuffer());
+  }
+
+  async openReadStream(nodeId: string): Promise<Readable> {
+    const res = await fetch(this.urlFor(nodeId), { method: 'GET', headers: this.headers() });
+    if (!res.ok || !res.body) throw new Error(`WebDAV GET stream ${nodeId} failed: HTTP ${res.status}`);
+    return Readable.fromWeb(res.body as unknown as NodeWebReadableStream);
+  }
+
+  async putStream(parentId: string, name: string, stream: Readable, size: number): Promise<string> {
+    const targetId = normalizeNodeId(path.posix.join(normalizeNodeId(parentId), name));
+    const extra: Record<string, string> = size >= 0 ? { 'Content-Length': String(size) } : {};
+    const res = await fetch(this.urlFor(targetId), {
+      method: 'PUT',
+      headers: this.headers(extra),
+      body: Readable.toWeb(stream) as unknown as BodyInit,
+      duplex: 'half',
+    } as RequestInit);
+    if (!res.ok) throw new Error(`WebDAV PUT stream ${targetId} failed: HTTP ${res.status}`);
+    return targetId;
   }
 
   async remove(nodeId: string): Promise<void> {

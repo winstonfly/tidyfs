@@ -1,5 +1,7 @@
 import { createHash, createHmac } from 'node:crypto';
 import * as path from 'node:path';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { normalizeNodeId, TRASH_DIR_NAME } from './local.js';
 import type { Capabilities, FileNode, ScanOptions, Store } from './store.js';
 
@@ -56,7 +58,7 @@ export class S3Store implements Store {
     objectPath: string,
     query: Record<string, string> = {},
     extraHeaders: Record<string, string> = {},
-    body: string | Buffer = '',
+    body: string | Buffer | Readable = '',
   ): Promise<Response> {
     const url = new URL(`${this.endpoint}/${this.cfg.bucket}${objectPath ? `/${objectPath}` : ''}`);
     const sortedQuery = Object.entries(query).sort(([a], [b]) => a.localeCompare(b));
@@ -65,7 +67,8 @@ export class S3Store implements Store {
     const now = new Date();
     const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
     const dateStamp = amzDate.slice(0, 8);
-    const payloadHash = sha256Hex(body);
+    const isStream = body instanceof Readable;
+    const payloadHash = isStream ? 'UNSIGNED-PAYLOAD' : sha256Hex(body);
 
     const headers: Record<string, string> = {
       host: url.host,
@@ -103,11 +106,15 @@ export class S3Store implements Store {
 
     const fetchBody = method === 'GET' || method === 'HEAD' || method === 'DELETE'
       ? undefined
-      : typeof body === 'string'
-        ? body
-        : new Uint8Array(body);
+      : isStream
+        ? (Readable.toWeb(body) as unknown as BodyInit)
+        : typeof body === 'string'
+          ? body
+          : new Uint8Array(body);
 
-    return fetch(url.toString(), { method, headers, body: fetchBody });
+    const init: RequestInit & { duplex?: 'half' } = { method, headers, body: fetchBody };
+    if (isStream) init.duplex = 'half';
+    return fetch(url.toString(), init);
   }
 
   async list(opts: ScanOptions = {}): Promise<FileNode[]> {
@@ -202,6 +209,22 @@ export class S3Store implements Store {
     const res = await this.signedFetch('GET', key);
     if (!res.ok) throw new Error(`S3 GetObject failed: HTTP ${res.status}`);
     return Buffer.from(await res.arrayBuffer());
+  }
+
+  async openReadStream(nodeId: string): Promise<Readable> {
+    const key = this.keyFor(nodeId);
+    const res = await this.signedFetch('GET', key);
+    if (!res.ok || !res.body) throw new Error(`S3 GetObject stream failed: HTTP ${res.status}`);
+    return Readable.fromWeb(res.body as unknown as NodeWebReadableStream);
+  }
+
+  async putStream(parentId: string, name: string, stream: Readable, size: number): Promise<string> {
+    const targetId = normalizeNodeId(path.posix.join(normalizeNodeId(parentId), name));
+    const key = this.keyFor(targetId);
+    const extra: Record<string, string> = size >= 0 ? { 'content-length': String(size) } : {};
+    const res = await this.signedFetch('PUT', key, {}, extra, stream);
+    if (!res.ok) throw new Error(`S3 PutObject stream failed: HTTP ${res.status}`);
+    return targetId;
   }
 
   async remove(nodeId: string): Promise<void> {

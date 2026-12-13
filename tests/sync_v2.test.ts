@@ -1,9 +1,11 @@
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { TidyDB } from '../src/db/sqlite.js';
 import { LocalStore, TRASH_DIR_NAME } from '../src/store/local.js';
+import type { Capabilities, FileNode, Store } from '../src/store/store.js';
 import { SyncEngine } from '../src/sync/engine.js';
 
 async function mkTempWorkspace(): Promise<{ root: string; dirA: string; dirB: string; db: TidyDB }> {
@@ -118,6 +120,66 @@ describe('tidyfs v0.2.0 universal sync & 3-way bisync', () => {
       const bFiles = await fs.readdir(dirB);
       expect(aFiles.some((f) => f.startsWith('shared.conflict-B-'))).toBe(true);
       expect(bFiles.some((f) => f.startsWith('shared.conflict-A-'))).toBe(true);
+    } finally {
+      db.close();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses constant-memory streaming (openReadStream -> putStream) without calling Buffer read()', async () => {
+    const { root, dirA, db } = await mkTempWorkspace();
+    try {
+      const payload = Buffer.alloc(3 * 1024 * 1024, 0xab); // 3 MiB
+      await fs.writeFile(path.join(dirA, 'movie.mkv'), payload);
+
+      const storeA = await LocalStore.create(dirA);
+      // Wrap storeA to fail if read() is ever called (proving openReadStream is used)
+      const streamingSrc: Store = {
+        id: 'mock-stream-src',
+        root: dirA,
+        capabilities: (): Capabilities => storeA.capabilities(),
+        list: (o) => storeA.list(o),
+        mkdir: (p, n) => storeA.mkdir(p, n),
+        move: (id, dp, nn) => storeA.move(id, dp, nn),
+        rename: (id, nn) => storeA.rename(id, nn),
+        put: (p, n, d) => storeA.put(p, n, d),
+        remove: (id) => storeA.remove(id),
+        exists: (id) => storeA.exists(id),
+        read: async () => {
+          throw new Error('Buffer read() must NOT be called when streaming is supported!');
+        },
+        openReadStream: (id) => storeA.openReadStream(id),
+      };
+
+      let receivedBytes = 0;
+      let streamUsed = false;
+      const streamingDst: Store = {
+        id: 'mock-stream-dst',
+        root: '/remote',
+        capabilities: (): Capabilities => ({ idBased: false, batchMove: false, instantUpload: false, serverSideMove: true }),
+        list: async (): Promise<FileNode[]> => [],
+        mkdir: async (p, n) => ({ nodeId: path.posix.join(p, n), existed: true }),
+        move: async () => '/',
+        rename: async () => '/',
+        put: async () => {
+          throw new Error('Buffer put() must NOT be called when putStream is supported!');
+        },
+        putStream: async (_p, _n, stream: Readable) => {
+          streamUsed = true;
+          for await (const chunk of stream) {
+            receivedBytes += (chunk as Buffer).length;
+          }
+          return '/movie.mkv';
+        },
+        remove: async () => {},
+        exists: async () => false,
+      };
+
+      const engine = new SyncEngine(db, streamingSrc, streamingDst);
+      const summary = await engine.sync({ mode: 'copy' });
+      expect(streamUsed).toBe(true);
+      expect(summary.uploaded).toBe(1);
+      expect(receivedBytes).toBe(payload.length);
     } finally {
       db.close();
       await fs.rm(root, { recursive: true, force: true });

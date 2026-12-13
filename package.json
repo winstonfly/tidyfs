@@ -1,6 +1,6 @@
 {
   "name": "@winstonfly/tidyfs",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "AI-powered, Git-like reversible file organizer & sync harness with Claude-style interactive TUI",
   "license": "MIT",
   "type": "module",

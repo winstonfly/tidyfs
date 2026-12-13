@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { Transform } from 'node:stream';
 import type { BisyncStateRecord, TidyDB } from '../db/sqlite.js';
 import type { MovePayload, PutPayload, RenamePayload } from '../harness/types.js';
 import { generatePlan } from '../planner/planner.js';
 import type { CompiledRuleSet } from '../planner/rules.js';
 import type { TMDBConfig } from '../planner/tmdb.js';
 import { hashFileFor115, Store115 } from '../store/cloud115.js';
-import { LocalStore, normalizeNodeId, TRASH_DIR_NAME } from '../store/local.js';
+import { hashFileSha1, LocalStore, normalizeNodeId, TRASH_DIR_NAME } from '../store/local.js';
 import type { FileNode, Store } from '../store/store.js';
 
 export type SyncMode = 'copy' | 'mirror' | 'bisync';
@@ -133,6 +134,56 @@ async function writeNodeBytes(
     return store.putOverwrite(parentId, name, data);
   }
   return store.put(parentId, name, data);
+}
+
+/**
+ * Constant-memory file transfer between ANY two Stores:
+ * 1. Local -> Local: OS-level copyFile (instant APFS clonefile / Linux copy_file_range)
+ * 2. Streaming: src.openReadStream() -> single-pass SHA1 Transform -> dst.putStream() (<32MB RAM even for 100GB ISO)
+ * 3. Fallback: Buffer read/write for custom stores without streaming support
+ */
+async function transferNode(
+  srcStore: Store,
+  srcNode: FileNode,
+  dstStore: Store,
+  dstParentId: string,
+  dstName: string,
+  needHash: boolean,
+): Promise<{ size: number; sha1: string }> {
+  // Fast path 1: Local -> Local OS-level copy (zero RAM buffering)
+  if (srcStore instanceof LocalStore && dstStore instanceof LocalStore) {
+    const srcAbs = path.join(srcStore.root, normalizeNodeId(srcNode.relPath).replace(/^\/+/, ''));
+    await dstStore.copyFromLocal(srcAbs, dstParentId, dstName);
+    const sha1 = srcNode.sha1 || (needHash ? await hashFileSha1(srcAbs) : '');
+    return { size: srcNode.size, sha1 };
+  }
+
+  // Fast path 2: Constant-memory streaming pipeline with single-pass SHA1
+  if (srcStore.openReadStream && dstStore.putStream) {
+    const rawStream = await srcStore.openReadStream(srcNode.nodeId);
+    let bytes = 0;
+    const hasher = needHash && !srcNode.sha1 ? createHash('sha1') : null;
+    const tap = new Transform({
+      transform(chunk, _enc, cb) {
+        bytes += chunk.length;
+        hasher?.update(chunk);
+        cb(null, chunk);
+      },
+    });
+    rawStream.on('error', (err) => tap.destroy(err));
+    const piped = rawStream.pipe(tap);
+    await dstStore.putStream(dstParentId, dstName, piped, srcNode.size);
+    return {
+      size: bytes || srcNode.size,
+      sha1: srcNode.sha1 || (hasher ? hasher.digest('hex') : ''),
+    };
+  }
+
+  // Fallback: Buffer transfer
+  const buf = await readNodeBytes(srcStore, srcNode);
+  const sha1 = srcNode.sha1 || (needHash ? sha1Hex(buf) : '');
+  await writeNodeBytes(dstStore, dstParentId, dstName, buf);
+  return { size: buf.length, sha1 };
 }
 
 /**
@@ -601,25 +652,30 @@ export class SyncEngine {
               }
             }
 
-            const buf = await readNodeBytes(this.src, nodeA);
-            const hash = nodeA.sha1 || sha1Hex(buf);
-            await writeNodeBytes(this.dst, dstParentId, dstName, buf);
+            const { size, sha1: hash } = await transferNode(
+              this.src,
+              nodeA,
+              this.dst,
+              dstParentId,
+              dstName,
+              syncPlan.mode === 'bisync',
+            );
             const nowIso = new Date().toISOString();
             this.db.upsertSyncTask({
               taskId,
               srcUri: `${this.src.id}${action.srcRel}`,
               dstUri: `${this.dst.id}${action.dstRel}`,
-              size: buf.length,
+              size,
               sha1: hash,
               preSha1: '',
               uploadedParts: '',
               status: 'done',
               updatedAt: nowIso,
             });
-            recordBisync(action.relPath, buf.length, hash, nodeA.modTime, nowIso);
+            recordBisync(action.relPath, size, hash, nodeA.modTime, nowIso);
             summary.uploaded++;
-            summary.bytesTransferred += buf.length;
-            emit('uploaded', buf.length);
+            summary.bytesTransferred += size;
+            emit('uploaded', size);
             continue;
           }
 
@@ -628,14 +684,19 @@ export class SyncEngine {
             const srcDir = path.posix.dirname(action.srcRel);
             const srcName = path.posix.basename(action.srcRel);
             const srcParentId = await ensureSrcDir(srcDir);
-            const buf = await readNodeBytes(this.dst, nodeB);
-            const hash = nodeB.sha1 || sha1Hex(buf);
-            await writeNodeBytes(this.src, srcParentId, srcName, buf);
+            const { size, sha1: hash } = await transferNode(
+              this.dst,
+              nodeB,
+              this.src,
+              srcParentId,
+              srcName,
+              syncPlan.mode === 'bisync',
+            );
             const nowIso = new Date().toISOString();
-            recordBisync(action.relPath, buf.length, hash, nowIso, nodeB.modTime);
+            recordBisync(action.relPath, size, hash, nowIso, nodeB.modTime);
             summary.uploaded++;
-            summary.bytesTransferred += buf.length;
-            emit('copied', buf.length);
+            summary.bytesTransferred += size;
+            emit('copied', size);
             continue;
           }
 
@@ -660,26 +721,22 @@ export class SyncEngine {
           }
 
           if (action.kind === 'conflict') {
-            // Preserve both versions safely without overwriting either side!
+            // Preserve both versions safely using constant-memory streaming without overwriting either side!
             const nodeA = action.nodeA!;
             const nodeB = action.nodeB!;
             const conflictOnA = buildConflictName(action.relPath, 'B');
             const conflictOnB = buildConflictName(action.relPath, 'A');
-            const [bufA, bufB] = await Promise.all([
-              readNodeBytes(this.src, nodeA),
-              readNodeBytes(this.dst, nodeB),
-            ]);
             const [parentA, parentB] = await Promise.all([
               ensureSrcDir(path.posix.dirname(conflictOnA)),
               ensureDstDir(path.posix.dirname(conflictOnB)),
             ]);
-            await Promise.all([
-              writeNodeBytes(this.src, parentA, path.posix.basename(conflictOnA), bufB),
-              writeNodeBytes(this.dst, parentB, path.posix.basename(conflictOnB), bufA),
+            const [resBtoA, resAtoB] = await Promise.all([
+              transferNode(this.dst, nodeB, this.src, parentA, path.posix.basename(conflictOnA), false),
+              transferNode(this.src, nodeA, this.dst, parentB, path.posix.basename(conflictOnB), false),
             ]);
             summary.conflicts++;
-            summary.bytesTransferred += bufA.length + bufB.length;
-            emit('conflict', bufA.length + bufB.length);
+            summary.bytesTransferred += resBtoA.size + resAtoB.size;
+            emit('conflict', resBtoA.size + resAtoB.size);
             continue;
           }
         } catch (err) {

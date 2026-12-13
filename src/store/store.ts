@@ -1,3 +1,5 @@
+import type { Readable } from 'node:stream';
+
 export interface Capabilities {
   idBased: boolean; // true for 115/GDrive, false for Local/S3
   batchMove: boolean; // true for 115 coalesced batch move
@@ -33,8 +35,12 @@ export interface Store {
   put(parentId: string, name: string, data: string | Buffer): Promise<string>;
   /** Write or overwrite a file (used by sync/bisync updates). Defaults to `put` when omitted. */
   putOverwrite?(parentId: string, name: string, data: string | Buffer): Promise<string>;
-  /** Read raw file bytes (used for cross-store sync A->B / B->A). */
+  /** Read raw file bytes (small files / fallback). */
   read?(nodeId: string): Promise<Buffer>;
+  /** Open a constant-memory readable stream for large-file sync (e.g. multi-GB video/ISO). */
+  openReadStream?(nodeId: string): Promise<Readable>;
+  /** Stream-write a file with constant memory (overwriting if it exists). */
+  putStream?(parentId: string, name: string, stream: Readable, size: number): Promise<string>;
   remove(nodeId: string): Promise<void>;
   exists(nodeId: string): Promise<boolean>;
   close?(): Promise<void> | void;

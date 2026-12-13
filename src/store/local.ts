@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, createWriteStream } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import type { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import type { Capabilities, FileNode, ScanOptions, Store } from './store.js';
 
 export const TRASH_DIR_NAME = '.tidyfs_trash';
@@ -213,6 +215,48 @@ export class LocalStore implements Store {
   async read(nodeId: string): Promise<Buffer> {
     const abs = this.safeAbs(nodeId);
     return fs.readFile(abs);
+  }
+
+  async openReadStream(nodeId: string): Promise<Readable> {
+    const abs = this.safeAbs(nodeId);
+    return createReadStream(abs, { highWaterMark: 1024 * 1024 });
+  }
+
+  async putStream(parentId: string, name: string, stream: Readable, _size: number): Promise<string> {
+    if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) {
+      throw new Error(`Invalid file name: ${name}`);
+    }
+    const targetId = normalizeNodeId(path.posix.join(normalizeNodeId(parentId), name));
+    const abs = this.safeAbs(targetId);
+    await fs.mkdir(path.dirname(abs), { recursive: true });
+    const tmpAbs = `${abs}.tidyfs-tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      await pipeline(stream, createWriteStream(tmpAbs, { highWaterMark: 1024 * 1024 }));
+      await fs.rename(tmpAbs, abs);
+    } catch (err) {
+      await fs.unlink(tmpAbs).catch(() => {});
+      throw err;
+    }
+    return targetId;
+  }
+
+  /** Fast OS-level file copy (APFS clonefile on macOS, copy_file_range on Linux). */
+  async copyFromLocal(srcAbs: string, parentId: string, name: string): Promise<string> {
+    if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) {
+      throw new Error(`Invalid file name: ${name}`);
+    }
+    const targetId = normalizeNodeId(path.posix.join(normalizeNodeId(parentId), name));
+    const abs = this.safeAbs(targetId);
+    await fs.mkdir(path.dirname(abs), { recursive: true });
+    const tmpAbs = `${abs}.tidyfs-tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      await fs.copyFile(srcAbs, tmpAbs);
+      await fs.rename(tmpAbs, abs);
+    } catch (err) {
+      await fs.unlink(tmpAbs).catch(() => {});
+      throw err;
+    }
+    return targetId;
   }
 
   async remove(nodeId: string): Promise<void> {
