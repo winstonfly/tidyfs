@@ -130,13 +130,14 @@ export class ExternalDriverStore implements Store {
     return new ExternalDriverStore(proc, hs, timeoutMs, pending, stderrChunks);
   }
 
-  private call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  private call<T>(method: string, params: Record<string, unknown> = {}, customTimeoutMs?: number): Promise<T> {
     const id = this.nextId++;
+    const timeout = customTimeoutMs ?? this.timeoutMs;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Driver RPC timeout after ${this.timeoutMs}ms on ${method}`));
-      }, this.timeoutMs);
+        reject(new Error(`Driver RPC timeout after ${timeout}ms on ${method}`));
+      }, timeout);
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
@@ -147,10 +148,15 @@ export class ExternalDriverStore implements Store {
   }
 
   async list(opts: ScanOptions = {}): Promise<FileNode[]> {
-    const res = await this.call<{ nodes: FileNode[] }>('fs.list', {
-      computeSha1: Boolean(opts.computeSha1),
-      ignoreTrash: opts.ignoreTrash ?? true,
-    });
+    // Cloud drives with anti-risk QPS throttling can take >30s on deep folders.
+    const res = await this.call<{ nodes: FileNode[] }>(
+      'fs.list',
+      {
+        computeSha1: Boolean(opts.computeSha1),
+        ignoreTrash: opts.ignoreTrash ?? true,
+      },
+      300_000,
+    );
     return (res.nodes ?? []).map((n) => ({
       ...n,
       storeId: n.storeId || this.id,

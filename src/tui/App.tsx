@@ -140,16 +140,15 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     setTimeline((prev) => [...prev, { ...item, id: Date.now() + Math.random() }]);
   };
 
-  const refreshScan = async (computeSha1 = false): Promise<{ files: number; dirs: number; hasYaml: boolean; ms: number }> => {
+  const refreshScan = async (
+    computeSha1 = false,
+    preferCache = false,
+  ): Promise<{ files: number; dirs: number; hasYaml: boolean; ms: number; fromCache: boolean }> => {
     const t0 = Date.now();
     const st = await openStore(resolvedRoot);
     const db = new TidyDB(dbPath);
     try {
       setActiveStoreId(st.id);
-      const nodes = await st.list({ computeSha1, ignoreTrash: true });
-      db.replaceStoreNodes(st.id, nodes);
-      const files = nodes.filter((n) => !n.isDir).length;
-      const dirs = nodes.filter((n) => n.isDir).length;
       const hasYaml =
         st instanceof LocalStore
           ? await fs
@@ -157,9 +156,24 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
               .then(() => true)
               .catch(() => false)
           : false;
+
+      if (preferCache && !computeSha1) {
+        const cached = db.listNodes(st.id);
+        if (cached.length > 0) {
+          const files = cached.filter((n) => !n.isDir).length;
+          const dirs = cached.filter((n) => n.isDir).length;
+          setFileStats({ files, dirs, hasYaml });
+          return { files, dirs, hasYaml, ms: Date.now() - t0, fromCache: true };
+        }
+      }
+
+      const nodes = await st.list({ computeSha1, ignoreTrash: true });
+      db.replaceStoreNodes(st.id, nodes);
+      const files = nodes.filter((n) => !n.isDir).length;
+      const dirs = nodes.filter((n) => n.isDir).length;
       const stats = { files, dirs, hasYaml };
       setFileStats(stats);
-      return { ...stats, ms: Date.now() - t0 };
+      return { ...stats, ms: Date.now() - t0, fromCache: false };
     } finally {
       await st.close?.();
       db.close();
@@ -168,16 +182,20 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
 
   useEffect(() => {
     setBusy(true);
-    setBusyLabel('Indexing directory into Shadow FS...');
-    refreshScan(false)
+    setBusyLabel(isRemoteTarget ? `Connecting to ${resolvedRoot} (loading Shadow FS)...` : 'Indexing directory into Shadow FS...');
+    refreshScan(false, isRemoteTarget)
       .then((s) => {
         pushItem({
           kind: 'tool',
           tool: 'Scan',
           args: resolvedRoot,
           lines: [
-            `${s.files} files, ${s.dirs} dirs indexed into Shadow FS (${s.ms}ms)`,
-            s.hasYaml ? `Detected ${DEFAULT_RULE_FILE_NAME} (0-token declarative rules active)` : 'Using built-in rules (run /init to customize tidyfs.yaml)',
+            s.fromCache
+              ? `${s.files} files, ${s.dirs} dirs loaded from local Shadow FS cache (${s.ms}ms · run /scan to refresh)`
+              : `${s.files} files, ${s.dirs} dirs indexed into Shadow FS (${s.ms}ms)`,
+            s.hasYaml
+              ? `Detected ${DEFAULT_RULE_FILE_NAME} (0-token declarative rules active)`
+              : 'Using built-in rules (run /init to customize tidyfs.yaml)',
           ],
           status: 'ok',
         });
