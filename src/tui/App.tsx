@@ -27,6 +27,8 @@ const BRAND = '#D97757'; // Claude Code signature warm terracotta accent
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 const SLASH_COMMANDS = [
+  { cmd: '/use', desc: 'Switch target dir or remote alias (e.g. /use my115_inbox: or /use ~/Downloads)' },
+  { cmd: '/remotes', desc: 'List all configured 115 / cloud remote aliases' },
   { cmd: '/find', desc: 'Instantly locate files by keyword or --dups (e.g. /find 规划 docx)' },
   { cmd: '/plan', desc: 'Generate a reversible change plan (0-token rules + optional AI)' },
   { cmd: '/distill', desc: 'Distill natural language (or latest plan) into 0-token tidyfs.yaml' },
@@ -91,11 +93,17 @@ function describeOpShort(op: OpRecord): { tag: string; summary: string } {
 
 export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): React.ReactElement {
   const { exit } = useApp();
+  const [currentTarget, setCurrentTarget] = useState(targetDir);
   const isRemoteTarget = useMemo(
-    () => /^([A-Za-z0-9_-]+:|115:\/\/|webdav:\/\/|s3:\/\/|https?:\/\/)/.test(targetDir.trim()),
-    [targetDir],
+    () => /^([A-Za-z0-9_-]+:|115:\/\/|webdav:\/\/|s3:\/\/|https?:\/\/)/.test(currentTarget.trim()),
+    [currentTarget],
   );
-  const resolvedRoot = useMemo(() => (isRemoteTarget ? targetDir.trim() : path.resolve(targetDir)), [targetDir, isRemoteTarget]);
+  const resolvedRoot = useMemo(() => {
+    const t = currentTarget.trim();
+    if (isRemoteTarget) return t;
+    if (t.startsWith('~/')) return path.join(process.env.HOME || '', t.slice(2));
+    return path.resolve(t);
+  }, [currentTarget, isRemoteTarget]);
   const [activeStoreId, setActiveStoreId] = useState<string>('');
   const [pack, setPack] = useState(initialPack);
   const [input, setInput] = useState('');
@@ -808,6 +816,37 @@ export function App({ targetDir, dbPath, initialPack = 'general' }: AppProps): R
     if (text.startsWith('/undo')) {
       const argTx = text.split(/\s+/)[1];
       await runUndo(argTx);
+      return;
+    }
+
+    if (text === '/remotes') {
+      const cfg = await loadGlobalConfig();
+      const entries = Object.entries(cfg.remotes ?? {});
+      const lines =
+        entries.length === 0
+          ? ['No remote aliases configured yet. Use `tidyfs settings remote add ...`']
+          : entries.map(([alias, r]) => {
+              const cid = r.config?.root_cid !== undefined ? ` (root_cid=${String(r.config.root_cid)})` : '';
+              return `${(alias + ':').padEnd(16)} ${r.uri || r.driver || ''}${cid}`;
+            });
+      pushItem({ kind: 'tool', tool: 'Remotes', args: '~/.tidyfs/config.yaml', lines, status: 'ok' });
+      return;
+    }
+
+    if (text.startsWith('/use') || text.startsWith('/cd')) {
+      const nextTarget = text.replace(/^\/(?:use|cd)\s*/i, '').trim();
+      if (!nextTarget) {
+        const cfg = await loadGlobalConfig();
+        const names = Object.keys(cfg.remotes ?? {}).map((k) => `${k}:`);
+        pushItem({
+          kind: 'hint',
+          text: `Usage: /use <path-or-alias>  (available remotes: ${names.length > 0 ? names.join(', ') : 'none'})`,
+        });
+        return;
+      }
+      setPending(null);
+      setExcludedIds(new Set());
+      setCurrentTarget(nextTarget);
       return;
     }
 
