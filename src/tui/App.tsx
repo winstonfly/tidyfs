@@ -37,6 +37,7 @@ const SLASH_COMMANDS = [
   { cmd: '/pack', desc: 'Switch domain pack: /pack general | /pack media' },
   { cmd: '/init', desc: 'Create starter tidyfs.yaml rules in target directory' },
   { cmd: '/log', desc: 'Show recent transaction history' },
+  { cmd: '/resume', desc: 'Resume a partially applied/failed transaction (/resume [tx_id])' },
   { cmd: '/undo', desc: 'Roll back latest (or specified) applied transaction' },
   { cmd: '/settings', desc: 'View or update settings dynamically (/settings set <key> <val>)' },
   { cmd: '/help', desc: 'Show keyboard shortcuts & slash commands' },
@@ -237,11 +238,11 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
       .finally(() => setBusy(false));
   }, [resolvedRoot, hasSwitchedTarget]);
 
-  const executePending = async (target: PendingPlan, excluded: Set<string>): Promise<void> => {
+  const executePending = async (target: PendingPlan, excluded: Set<string>, resume = false): Promise<void> => {
     setUiMode('input');
     setPending(null);
     setBusy(true);
-    setBusyLabel(`Applying ${target.plan.txId}...`);
+    setBusyLabel(`${resume ? 'Resuming' : 'Applying'} ${target.plan.txId}...`);
     const t0 = Date.now();
     const recordedSteps: LiveStep[] = [];
 
@@ -254,12 +255,13 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
     });
 
     try {
-      const st = await openStore(resolvedRoot);
+      const st = await openStore(target.plan.rootPath || resolvedRoot);
       const db = new TidyDB(dbPath);
       try {
         const exec = new Executor(db, st);
         const summary = await exec.apply(target.plan.txId, {
           excludedOpIds: excluded,
+          resume,
           onProgress: (ev) => {
             const { tag, summary: desc } = describeOpShort(ev.op);
             const entry: LiveStep = {
@@ -865,6 +867,28 @@ export function App({ targetDir, dbPath, initialPack = 'general', autoScanOnStar
         db.close();
       }
       return;
+    }
+
+    if (text.startsWith('/resume')) {
+      const argTx = text.split(/\s+/)[1];
+      const db = new TidyDB(dbPath);
+      try {
+        const targetPlan = argTx
+          ? db.getPlan(argTx)
+          : db.listPlans(20).find((p) => p.status === 'failed' || p.status === 'applying');
+        if (!targetPlan) {
+          pushItem({ kind: 'hint', text: 'No failed/interrupted transaction found to resume.' });
+          return;
+        }
+        const ops = db.getOps(targetPlan.txId);
+        db.close();
+        await executePending({ plan: targetPlan, ops, diffLines: buildDiffLines(ops) }, new Set(), true);
+        return;
+      } finally {
+        try {
+          db.close();
+        } catch {}
+      }
     }
 
     if (text.startsWith('/undo')) {
