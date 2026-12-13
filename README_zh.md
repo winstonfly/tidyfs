@@ -9,7 +9,7 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.5-brightgreen)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-[English](./README.md) · [简体中文](./README_zh.md) · [115 网盘官方插件](https://github.com/winstonfly/tidyfs-driver-115)
+[English](./README.md) · [简体中文](./README_zh.md) · [115 网盘官方插件](https://github.com/winstonfly/tidyfs-driver-115) · [MoviePilot 联动插件](./integrations/moviepilot/README.md)
 
 </div>
 

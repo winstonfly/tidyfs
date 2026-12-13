@@ -1,0 +1,14 @@
+{
+  "TidyFSBridge": {
+    "name": "TidyFS 智能整理同步桥接",
+    "description": "监听下载/入库完成事件，调用 tidyfs 进行零硬删可回滚整理、恒定内存流式同步（copy/mirror/bisync），并可选通知 Zinora 扫描。",
+    "labels": "文件整理,同步,115,WebDAV,S3",
+    "version": "0.1.0",
+    "icon": "https://raw.githubusercontent.com/winstonfly/tidyfs/main/docs/icon.png",
+    "author": "winstonfly",
+    "level": 1,
+    "history": {
+      "v0.1.0": "初始版本：支持 TransferComplete 自动触发 tidyfs sync --organize media、手动一键触发、dry-run 预览与 Zinora 扫库回调。"
+    }
+  }
+}
